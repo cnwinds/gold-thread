@@ -957,16 +957,6 @@ def _sample_counts(cfg: Dict[str, Any]) -> Dict[str, Dict[str, int]]:
     return out
 
 
-def _human(ann: Dict[str, Any]) -> Dict[str, Any]:
-    hr = ann.get("human_review")
-    if not isinstance(hr, dict):
-        hr = {}
-        ann["human_review"] = hr
-    hr.setdefault("items", {})
-    hr.setdefault("history", [])
-    return hr
-
-
 @app.get("/api/sessions")
 def sessions(q: str = "", label: str = "") -> Dict[str, Any]:
     cfg = load_config()
@@ -1069,29 +1059,12 @@ def session_items(sid: str, body: ItemsBody) -> Dict[str, Any]:
     e = _gold_entry(cfg, sid)
     path = Path(e["annotation_file"])
     ann = read_json(path, default={}) or {}
-    hr = _human(ann)
-    for mid, patch in (body.items or {}).items():
-        cur = dict(hr["items"].get(mid) or {})
-        for k, v in (patch or {}).items():
-            if k == "step" and v not in ("exclude", "keep", None):
-                raise HTTPException(400, f"step 取值非法: {v}")
-            if k == "rewrite" and v not in ("edited", None):
-                raise HTTPException(400, "rewrite 只允许 edited（模型改写已废弃）")
-            if k not in ("step", "rewrite", "edited_text", "comment"):
-                continue
-            cur[k] = v
-        if cur.get("rewrite") != "edited":
-            cur.pop("edited_text", None)
-        elif not str(cur.get("edited_text") or "").strip():
-            raise HTTPException(400, "手改内容不能为空")
-        cur = {k: v for k, v in cur.items() if v not in (None, "")}
-        if cur:
-            hr["items"][mid] = cur
-        else:
-            hr["items"].pop(mid, None)
-    hr["updated_at"] = now_iso()
+    try:
+        items = _mod("curation").update_items(ann, body.items)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     write_json_atomic(path, ann)
-    return {"ok": True, "items": hr["items"], "needs_regen": True, "regen_stage": "stage3"}
+    return {"ok": True, "items": items, "needs_regen": True, "regen_stage": "stage3"}
 
 
 class NoteBody(BaseModel):
@@ -1104,11 +1077,13 @@ def _set_session_decision(sid: str, decision: Optional[str], note: str) -> Dict[
     e = _gold_entry(cfg, sid)
     path = Path(e["annotation_file"])
     ann = read_json(path, default={}) or {}
-    hr = _human(ann)
-    hr["decision"] = decision
-    hr["decided_at"] = now_iso() if decision else None
-    hr["review_key"] = ann.get("review_key") if decision else None
-    hr["history"].append({"decision": decision or "unrejected", "at": now_iso(), "note": note})
+    cur = _mod("curation")
+    if decision == "rejected":
+        cur.reject(ann, note)
+    elif decision is None:
+        cur.unreject(ann, note)
+    else:
+        raise HTTPException(400, "decision 只能是 rejected 或空")
     write_json_atomic(path, ann)
     return {"ok": True, "decision": decision, "needs_regen": True, "regen_stage": "stage3"}
 

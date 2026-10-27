@@ -1,36 +1,36 @@
-"""模型判断层（judge）：唯一有权做"删除 / 折叠 / 改写 / 排除 / 评分 / 复核"的部件。
+"""模型判断层（judge）：只判断「删除 / 折叠 / 排除 / 接缝 / 评分 / 复核」，不写任何训练目标。
 
 职责边界（对应 DATASET_BEST_PRACTICES.md）：
 
   程序（本模块之外）只做模式化工作
       - 解析 .jsonl、按 user 切块、组窗口、拼 payload
-      - 确定性执行模型给出的决定（删/折/改/清/排）
-      - 记录血缘（by / reason / patch / 原文快照）、校验不变量、计数、落盘
+      - 确定性执行模型给出的决定（删/折/排），对不能作目标的步打 target_blocked
+      - 记录血缘（by / reason / 原文快照）、校验不变量、计数、落盘
       - 从已执行的变更中机械提取"接缝"
 
   模型（本模块）负责全部判断
-      - decide_steps   ：哪些步保留 / 剪除 / 折叠 / 改写 / 清空播报 / 排除出训练
-      - audit_seams    ：被删改后的接缝是否平滑，需要时给最小补丁
-      - audit_quality  ：整条会话质量报告 + 高光步骤（决定权重）
+      - decide_steps   ：哪些步保留 / 剪除 / 折叠 / 排除出训练目标
+      - audit_seams    ：被删改后的接缝是否平滑（只判断，不给补丁）
+      - audit_quality  ：整条会话质量报告 + 高光步骤
       - review_dpo     ：偏好对是真好还是仅风格差异
       - （回合级分类见 turnclassify.py，同一原则）
 
-所有提示词都把手册里的硬规则写进去，避免模型自由发挥。
+训练目标只删不写：模型输出的任何文本都不会进入 thinking。
+任何「为第 N 步生成内容」的 payload 都不得包含第 N 步自己的 tool results（防后见之明）。
 模型调用失败时返回空决定 -> 程序保持原样（不删不改），保证"失败只退化为保守"。
 """
 from __future__ import annotations
 
 import json
-import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from .common.config import load_config
 from .common.llm import chat_json
 
-PROMPT_VERSION = "judge.v1"
+PROMPT_VERSION = "judge.v3"
 
 MAX_STEPS_KEPT = 0.6  # 单会话最多剪除比例（安全阀，由程序强制）
 
@@ -48,17 +48,15 @@ D. 真实业务探针排错【必须保留，严禁剪除】：遇到未知格�
 
 【噪音（第 2 层网关）】必须剪除：模型配置/API 连通性测试、粘贴 Error 400/502/503、硬件与磁盘闲聊（设备能不能 root、C 盘清理）、与本任务无关的提问、纯"继续/可以/hi"。
 
-【思维链（阶段 2）】
-1. 严禁空 thinking：空思考且报错的步 -> 剪除；空思考但成功的步 -> 用它的对外播报文本内化为 thinking，或依据其工具调用合成一句"意图"。
-2. 超长发散思考（>2400 字或出现多次 Wait/Actually/Hold on 自我推翻）-> 压缩到 300~1600 字，保留"观测事实 -> 结构假设 -> 下一步验证动作"三段式，删除反复自我否定与默写的大段代码。
+【思维链（阶段 2）——你只判断，绝不改写】
+1. 空思考且报错的步 -> 剪除；空思考但成功的步 -> 保持 keep（程序会自动把它排除出训练目标，你不要补写任何内容）。
+2. 超长发散思考（>2400 字或出现多次 Wait/Actually/Hold on 自我推翻）、默写大段代码 -> exclude（保留在上下文中，不作训练目标）。
 3. 中间步骤静默执行：最终总结之前的工具步，对外文本应清空，只留 thinking + tool_call。【此项已由程序机械完成，你不需要再返回 clear_text】
-4. 心算十六进制/RJ-754 并自行打勾确认（如 "0x1e1e ✓"）-> 必须改写为"需用脚本实测验证"的表述，不得保留心算结论。
+4. 心算十六进制/IEEE-754 并自行打勾确认（如 "0x1e1e ✓"）而不用脚本验证 -> exclude。
 
 【纪律红线】
-- 严禁引入原文没有的偏移量、密钥、路径、版本号、结论；改写只能是"删减 + 措辞收敛"，不能新增事实。
-- 跨目录偷看（读/拷贝同级其他实验目录，如 /d/crack/xxx-glm/ 里读本不该读的东西）-> 该步标记 exclude（保留在流程中但排除出训练集）。
-- 语言必须与原文一致（英文原文输出英文）。
-- 段落结构沿用原文空行分段。"""
+- 你的输出里不得包含任何替换用的 thinking 文本；训练目标只删不写。
+- 跨目录偷看（读/拷贝同级其他实验目录，如 /d/crack/xxx-glm/ 里读本不该读的东西）-> 该步标记 exclude（保留在流程中但排除出训练集）。"""
 
 STEPS_SYSTEM = f"""你是工程分析 Agent 训练数据的判断员。给你一条已按手册清洗过的会话里的若干步骤，你逐条决定它们该怎么处理。
 
@@ -68,19 +66,17 @@ STEPS_SYSTEM = f"""你是工程分析 Agent 训练数据的判断员。给你一
 - keep    ：保留原样。
 - prune   ：整步删除（仅限上述 B/C 类弯路、噪音；D 类科学排错严禁 prune）。
 - fold    ：合并进上一步（仅当上一步是 write，本步是同一路径的 edit）。
-- rewrite ：替换 thinking（用于：空思考补齐、超长压缩、心算打勾修正、剔除措辞噪音）。必须给出 rewritten。
-- exclude ：保留在流程中但排除出训练集（跨目录违规等）。
-注意：对外播报的静默清空已由程序机械执行，不要返回 clear_text。
+- exclude ：保留在流程中但排除出训练目标（超长发散、心算打勾、跨目录违规、思路与动作不符等）。
+注意：对外播报的静默清空已由程序机械执行，不要返回 clear_text。没有 rewrite 动作，你不得输出任何替换文本。
 
 判断要点：
 1. 默认 keep。只有存在明确问题的步才动，宁可少动不可错删。
 2. D 类科学排错闭环、关键密钥/结构发现、并发侦察 -> 一律 keep。
-3. rewrite/压缩时必须保留全部事实（偏移量、字节数、密钥、路径、版本、结论），只删自我推翻与冗余。
+3. 一步的 thinking 有问题但动作正确、后续步骤依赖它 -> exclude（保留上下文，不当训练目标），不要 prune。
 4. 只输出 JSON。"""
 
 STEPS_SCHEMA = """输出 JSON：
-{"decisions":[{"msg_id":"原 id","action":"keep|prune|fold|rewrite|exclude",
-  "reason":"不超过 20 字","rewritten":"action=rewrite 时必填，否则省略"}]}
+{"decisions":[{"msg_id":"原 id","action":"keep|prune|fold|exclude","reason":"不超过 20 字"}]}
 约束：decisions 只需包含"非 keep"的步；没有需要处理的步就输出 {"decisions":[]}。"""
 
 SEAM_SYSTEM = f"""你是训练数据接缝审查员。程序的机械清洗会删除或折叠一些内容，可能留下断裂的上下文。
@@ -88,17 +84,15 @@ SEAM_SYSTEM = f"""你是训练数据接缝审查员。程序的机械清洗会�
 
 {_RULES}
 
-你的任务：判断接缝是否平滑。
+你的任务：只判断接缝是否平滑，不修补。
 1. 看后续步骤是否残留对被删内容的指代（例如 "the previous command failed"、"刚才那个包"、"上一步报错"）而该内容已被删除 -> 不平滑。
 2. 看上下文是否出现逻辑跳空（前一步还在 A，下一步直接跳到 C 且没有过渡）-> 不平滑。
-3. 不平滑时给出最小补丁：只允许重写"接缝后那一步"的 thinking，删掉悬空指代或补一句承接，**严禁新增事实、严禁补做被删的事**。
-4. 平滑则 smooth=true，不给补丁。
+3. 不平滑时程序会把"接缝后那一步"排除出训练目标（仍保留在上下文中）；你不得给出任何补丁或替换文本。
+4. 平滑则 smooth=true。
 只输出 JSON。"""
 
 SEAM_SCHEMA = """输出 JSON：
-{"seams":[{"seam_id":"原 id","smooth":true 或 false,
-  "issue":"不平滑时简述","patch_msg_id":"要重写的目标步 id（通常是 after）",
-  "patched_thinking":"重写后的完整 thinking（仅 smooth=false 时给）"}]}
+{"seams":[{"seam_id":"原 id","smooth":true 或 false,"issue":"不平滑时简述"}]}
 约束：seams 只需包含 smooth=false 的项；全部平滑就输出 {"seams":[]}。"""
 
 QUALITY_SYSTEM = f"""你是训练数据质量审计员。给你一条会话的概览与抽样步骤，输出质量报告和高光步骤。
@@ -107,13 +101,13 @@ QUALITY_SYSTEM = f"""你是训练数据质量审计员。给你一条会话的�
 
 质量报告要求：
 1. verdict：
-   - trainable   ：整体可用，接缝已修、无系统性病态。
+   - trainable   ：整体可用、无系统性病态。
    - needs_human ：局部可疑，需人工定夺。
    - discard     ：不值得训练（大量空思考、全程盲调工具、反复自我推翻、假阴性死胡同占主体、明显未完成就收尾）。
 2. 若"需要整条重写才能用"，必须置 needs_wholesale_rewrite=true，并在 reason 说明；
    这种情况程序会直接报告并放弃该会话，**你不允许通过重写把它救回来**。
 3. highlights：挑出真正的关键决策步（突破性发现、并发侦察、密钥/结构确认、正确止损切换方案），
-   每步给 why。其余步骤是常规步。高光步用于训练过采样权重。
+   每步给 why。其余步骤是常规步。高光仅供人工审核参考。
 只输出 JSON。"""
 
 QUALITY_SCHEMA = """输出 JSON：
@@ -148,7 +142,8 @@ DPO_SCHEMA = """输出 JSON：
 
 def _jcfg(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     cfg = cfg or load_config()
-    global _ITEM_THINK
+    global _ITEM_THINK, _TARGET_THINK
+    _TARGET_THINK = int((cfg.get("synth") or {}).get("max_target_thinking_chars", 4500) or 4500)
     j = dict(cfg.get("judge", {}) or {})
     j.setdefault("enabled", True)
     j.setdefault("model", "")
@@ -171,7 +166,6 @@ def _jcfg(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     j["decisions"] = {
         "prune": acts.get("prune", True),
         "fold": acts.get("fold", True),
-        "rewrite": acts.get("rewrite", True),
         "clear_text": acts.get("clear_text", True),
         "exclude": acts.get("exclude", True),
     }
@@ -315,22 +309,27 @@ def _result_brief(m: Dict[str, Any]) -> List[Dict[str, Any]]:
     ]
 
 
-_ITEM_THINK = 1100  # 单步送判的 thinking 截断（由 _jcfg 覆盖）
+_ITEM_THINK = 1100  # 概览类 payload（质量审计抽样）的 thinking 截断（由 _jcfg 覆盖）
+_TARGET_THINK = 4500  # 被判断步的 thinking 上限 = synth.max_target_thinking_chars（更长的本就不能当目标）
 
 
-def _step_payload(m: Dict[str, Any], no: int) -> Dict[str, Any]:
-    return {
+def _step_payload(m: Dict[str, Any], no: int, think_chars: Optional[int] = None,
+                  for_generation: bool = False) -> Dict[str, Any]:
+    """送判的单步摘要。for_generation=True 时（任何「为本步生成内容」的请求）不含本步 tool results，防后见之明。"""
+    think = m.get("raw_thinking") if m.get("raw_thinking") is not None else m.get("thinking")
+    out = {
         "msg_id": m.get("id"),
         "no": no,
         "turn": m.get("turn_index"),
-        "thinking": _clip(m.get("raw_thinking") or m.get("thinking"), int(_ITEM_THINK)),
-        "think_len": len((m.get("raw_thinking") or m.get("thinking") or "")),
+        "thinking": _clip(think, int(think_chars or _TARGET_THINK)),
+        "think_len": len(think or ""),
         "text": _clip(m.get("raw_text") or m.get("text"), 200),
         "tools": _tool_brief(m),
-        "results": _result_brief(m),
-        "flags": [f for f in (m.get("flags") or []) if f in (
-            "silent_executed", "thinking_compressed", "thinking_backfilled", "thinking_synthesized")],
+        "flags": [f for f in (m.get("flags") or []) if f in ("silent_executed", "state_folded", "detour_pruned")],
     }
+    if not for_generation:
+        out["results"] = _result_brief(m)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -339,7 +338,10 @@ def _step_payload(m: Dict[str, Any], no: int) -> Dict[str, Any]:
 
 def decide_steps(gold_messages: List[Dict[str, Any]], cfg: Optional[Dict[str, Any]] = None,
                  log=print, out_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Dict[str, Any]]:
-    """返回 {msg_id: {action, reason, rewritten}}；模型未提及的步即 keep。"""
+    """返回 {msg_id: {action, reason}}；模型未提及的步即 keep。
+
+    模型若仍返回 rewrite（已废弃），原样记为 action=rewrite、不带任何文本，由程序标记 target_blocked。
+    """
     cfg = cfg or load_config()
     j = _jcfg(cfg)
     if not j["enabled"]:
@@ -374,12 +376,9 @@ def decide_steps(gold_messages: List[Dict[str, Any]], cfg: Optional[Dict[str, An
                 continue
             if act not in ("keep", "prune", "fold", "rewrite", "exclude"):
                 continue
-            if act != "keep" and not j["decisions"].get(act, True):
+            if act not in ("keep", "rewrite") and not j["decisions"].get(act, True):
                 continue
-            if act == "rewrite" and not (d.get("rewritten") or "").strip():
-                continue
-            decisions[mid] = {"action": act, "reason": _clip(d.get("reason"), 60),
-                              "rewritten": (d.get("rewritten") or "").strip()}
+            decisions[mid] = {"action": act, "reason": _clip(d.get("reason"), 60)}
     return decisions
 
 
@@ -436,7 +435,7 @@ def prewarm(sessions: List[Dict[str, Any]], cfg: Optional[Dict[str, Any]] = None
 
 def audit_seams(seams: List[Dict[str, Any]], cfg: Optional[Dict[str, Any]] = None,
                 log=print, out_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Dict[str, Any]]:
-    """返回 {seam_id: {smooth, issue, patch_msg_id, patched_thinking}}。"""
+    """返回 {seam_id: {smooth, issue}}（只判断，不给补丁）。"""
     cfg = cfg or load_config()
     j = _jcfg(cfg)
     if not j["enabled"] or not seams:
@@ -457,8 +456,6 @@ def audit_seams(seams: List[Dict[str, Any]], cfg: Optional[Dict[str, Any]] = Non
             out_map[str(s["seam_id"])] = {
                 "smooth": bool(s.get("smooth", True)),
                 "issue": _clip(s.get("issue"), 120),
-                "patch_msg_id": s.get("patch_msg_id"),
-                "patched_thinking": (s.get("patched_thinking") or "").strip(),
             }
     return out_map
 
@@ -498,7 +495,7 @@ def audit_quality(gold_messages: List[Dict[str, Any]], stats: Dict[str, Any],
             "session_stats": stats_brief,
             "sampled": len(chunk),
             "total_steps": len(asst),
-            "steps": [_step_payload(m, i + 1) for i, m in enumerate(chunk)],
+            "steps": [_step_payload(m, i + 1, think_chars=_ITEM_THINK) for i, m in enumerate(chunk)],
         }
         return _call(QUALITY_SYSTEM, QUALITY_SCHEMA, payload, cfg, j, "quality", log)
 
@@ -545,8 +542,15 @@ def audit_quality(gold_messages: List[Dict[str, Any]], stats: Dict[str, Any],
         closing = closing or (out.get("closing_msg_id") if out.get("closing_msg_id") in valid else None)
 
     if failed and len(confs) == 0:
-        log(f"[judge] 质量报告全部失败（{failed} 块），按待人工处理")
-        return {}
+        log(f"[judge] 质量报告全部失败（{failed} 块），会话按审计缺失处理（不产样本）")
+        return {
+            "verdict": None, "failed": True, "confidence": 0.0,
+            "reason": f"质量审计全部失败（{failed}/{len(chunks)} 块）",
+            "problems": [], "needs_wholesale_rewrite": False, "highlights": [],
+            "audited_steps": len(sample), "total_steps": len(asst),
+            "chunks": len(chunks), "chunks_failed": failed,
+            "model": _model(cfg, j, "quality"), "prompt_version": PROMPT_VERSION,
+        }
     if failed:
         # 有块失败 -> 保守降级，绝不因为漏审而放行
         if sev[worst] < sev["needs_human"]:
@@ -650,13 +654,14 @@ def review_dpo(pairs: List[Dict[str, Any]], cfg: Optional[Dict[str, Any]] = None
         payload = {"pairs": [
             {
                 "sample_id": p.get("sample_id"),
-                "reason": (p.get("metadata") or {}).get("reason"),
+                "reason": (p.get("metadata") or {}).get("reason")
+                or ((p.get("metadata") or {}).get("origin") or {}).get("dpo_reason"),
                 "context_tail": [
                     {"from": c.get("from"), "value": _clip(c.get("value"), 260)}
                     for c in (p.get("conversations") or [])[-3:]
                 ],
-                "chosen": _clip((p.get("chosen") or {}).get("value"), 900),
-                "rejected": _clip((p.get("rejected") or {}).get("value"), 900),
+                "chosen": _clip((p.get("chosen") or {}).get("value"), _TARGET_THINK + 1500),
+                "rejected": _clip((p.get("rejected") or {}).get("value"), _TARGET_THINK + 1500),
             } for p in batch]}
         out = _call(DPO_SYSTEM, DPO_SCHEMA, payload, cfg, j, "dpo", log)
         _persist(batch, out)

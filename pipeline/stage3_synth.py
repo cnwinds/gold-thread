@@ -1,66 +1,61 @@
-"""Stage 3：从黄金会话合成训练数据（单步窗口 / 完整轨迹 / DPO / 诊断 / 切分 / 合成漏斗审计）。"""
+"""Stage 3：黄金会话 -> 候选样本（data/03_train/candidates/{sft,dpo}.jsonl + summary.json）。
+
+只经过统一准入（admission.session_gate / step_target_gate）、规范化与契约校验（contract），
+不写任何旧版 03_train/*.jsonl、dataset_info.json、handoff 或交付包（这些只由 release 产出）。
+
+训练目标只删不写：目标 thinking 一律取 raw_thinking（人工 edited_text 例外，且必审）；
+02_gold 里遗留的模型改写 `thinking` 字段在这里一律不读。
+"""
 from __future__ import annotations
 
+import hashlib
 import json
-import random
+import re
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-from . import curation, judge
+from . import admission, contract, judge
 from . import steps as stepcat
-from .handoff import write_handoff
 from .common.config import config_hash, load_config, stage_dirs
-from .common.format import conversation, to_openai, to_sharegpt
-from .common.quality import compact_thinking, evaluate_effective_step
-from .common.store import (
-    dump_index,
-    load_index,
-    now_iso,
-    read_json,
-    read_jsonl,
-    write_json_atomic,
-    write_jsonl_atomic,
-)
+from .common.format import to_sharegpt
+from .common.store import load_index, now_iso, read_json, read_jsonl, write_json_atomic, write_jsonl_atomic
 
 STAGE = "stage3"
 
 
-def _tools_json(flow_messages: List[Dict[str, Any]]) -> str:
+def _tools_json() -> str:
     from .common.pilog import DEFAULT_TOOLS
 
     return json.dumps(DEFAULT_TOOLS, ensure_ascii=False)
 
 
-def _pick_split(projects: List[str], cfg: Dict[str, Any]) -> Dict[str, str]:
-    scfg = cfg["synth"]
-    explicit = list(scfg.get("eval_projects") or [])
-    ratio = float(scfg.get("eval_ratio", 0.0))
-    unique = sorted(set(projects))
-    if explicit:
-        return {p: ("eval" if p in explicit else "train") for p in unique}
-    if ratio <= 0 or len(unique) < 2:
-        return {p: "train" for p in unique}
-    n_eval = max(1, round(len(unique) * ratio))
-    eval_set = set(unique[-n_eval:])
-    return {p: ("eval" if p in eval_set else "train") for p in unique}
+def content_hash(sample: Dict[str, Any]) -> str:
+    blob = {k: sample.get(k) for k in ("conversations", "chosen", "rejected", "tools")}
+    return hashlib.sha1(json.dumps(blob, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _subsegment_ranges(sid: str, cfg: Dict[str, Any]) -> List[Tuple[int, int]]:
-    """检查会话是否命中 synth.sft_allow_subsegments 白名单子段配置。"""
-    rules = cfg.get("synth", {}).get("sft_allow_subsegments") or []
-    ranges: List[Tuple[int, int]] = []
-    for r in rules:
-        if not isinstance(r, dict):
-            continue
-        pat = str(r.get("session_id") or "").strip()
-        if not pat:
-            continue
-        if pat == sid or sid.startswith(pat) or pat in sid:
-            s_step = int(r.get("start_step", 1))
-            e_step = int(r.get("end_step", 999999))
-            ranges.append((s_step, e_step))
-    return ranges
+# ---------------------------------------------------------------------------
+# 上下文拼装
+# ---------------------------------------------------------------------------
+
+def _context_filter(msgs: List[Dict[str, Any]], overrides: Dict[str, Dict[str, Any]]):
+    drop_calls = {
+        tc.get("id")
+        for m in msgs
+        if m.get("role") == "assistant" and not admission.in_context(m, overrides)
+        for tc in (m.get("tool_calls") or [])
+        if tc.get("id")
+    }
+
+    def _kept(m: Dict[str, Any]) -> bool:
+        if m.get("role") == "assistant":
+            return admission.in_context(m, overrides)
+        if m.get("role") == "tool" and m.get("tool_call_id") in drop_calls:
+            return False
+        return True
+
+    return _kept
 
 
 def _build_anchored_history(
@@ -71,7 +66,7 @@ def _build_anchored_history(
     root_msg: Optional[Dict[str, Any]],
     kept_fn,
 ) -> List[Dict[str, Any]]:
-    history = [h for h in msgs[max(0, idx - window_turns) : idx] if kept_fn(h)]
+    history = [h for h in msgs[max(0, idx - window_turns): idx] if kept_fn(h)]
     while history and history[0]["role"] == "tool":
         history = history[1:]
 
@@ -92,766 +87,530 @@ def _build_anchored_history(
     return cleaned
 
 
-def _negative_dpo(
-    msgs: List[Dict[str, Any]],
-    sys_msg: Optional[Dict[str, Any]],
-    root_msg: Optional[Dict[str, Any]],
-    dcfg: Dict[str, Any],
-    window_turns: int,
-    sid: str,
-    project: str,
-    split: str,
-    model: str,
-) -> List[Dict[str, Any]]:
-    """反例会话的病态步 -> DPO 对（chosen = 压缩修正后的 thinking）。"""
-    pairs: List[Dict[str, Any]] = []
-    min_chars = int(dcfg.get("min_thinking_chars", 80))
-    for idx, m in enumerate(msgs):
-        if m["role"] != "assistant":
-            continue
-        raw_q = m.get("raw_quality") or m.get("quality") or {}
-        bad = [
-            p for p in raw_q.get("pathologies", [])
-            if p in ("over_rumination_length", "over_rumination_doubt_loop", "mental_hex_checkmark")
-        ]
-        if not bad:
-            continue
-        original = m.get("raw_thinking") or m.get("thinking", "")
-        if len(original) < min_chars:
-            continue
-        compacted = compact_thinking(original, 1500)
-        if len(compacted) >= len(original) * 0.75:
-            continue
-        cleaned = _build_anchored_history(msgs, idx, window_turns, sys_msg, root_msg, lambda _: True)
-        convs: List[Dict[str, str]] = []
-        for h in cleaned:
-            convs.extend(to_sharegpt(h, strip_thinking=True))
-        if not convs:
-            continue
-        pairs.append(
-            {
-                "sample_id": f"dpo_neg::{sid}::{m['id']}",
-                "conversations": convs,
-                "chosen": to_sharegpt(m, override_thinking=compacted)[0],
-                "rejected": to_sharegpt(m, override_thinking=original)[0],
-                "metadata": {
-                    "source": "negative_step",
-                    "reason": ",".join(bad),
-                    "session_id": sid,
-                    "project_group": project,
-                    "split": split,
-                    "model": model,
-                    "msg_id": m["id"],
-                    "pathologies": bad,
-                    "rejected_think_len": len(original),
-                    "chosen_think_len": len(compacted),
-                },
-            }
-        )
-    return pairs
+def _prompt(history: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    for h in history:
+        out.extend(to_sharegpt(h, strip_thinking=True))
+    return contract.normalize_conversation(out)
 
 
-def _review_rewrite_dpo(
-    msgs: List[Dict[str, Any]],
-    rewrites: Dict[str, str],
-    excluded: set[str],
-    sys_msg: Optional[Dict[str, Any]],
-    root_msg: Optional[Dict[str, Any]],
-    window_turns: int,
-    sid: str,
-    project: str,
-    split: str,
-    model: str,
-) -> List[Dict[str, Any]]:
-    """黄金复核中采纳的模型重写/人工精修 -> 高质量思维链 DPO 偏好对。"""
-    pairs: List[Dict[str, Any]] = []
-    if not rewrites:
-        return pairs
-    for idx, m in enumerate(msgs):
-        if m["role"] != "assistant" or m["id"] not in rewrites or m["id"] in excluded:
-            continue
-        raw_think = (m.get("raw_thinking") or m.get("thinking") or "").strip()
-        new_think = (rewrites[m["id"]] or "").strip()
-        if not raw_think or not new_think or raw_think == new_think:
-            continue
-        raw_q = m.get("raw_quality") or m.get("quality") or {}
-        raw_pathos = raw_q.get("pathologies", [])
-        # 当原文存在思维链病态，或重写显著压缩了冗余长度（至少短 20%）时构造偏好对
-        if not raw_pathos and len(new_think) > len(raw_think) * 0.8:
-            continue
-        cleaned = _build_anchored_history(
-            msgs, idx, window_turns, sys_msg, root_msg, lambda x: x.get("id") not in excluded
-        )
-        convs: List[Dict[str, str]] = []
-        for h in cleaned:
-            convs.extend(to_sharegpt(h, strip_thinking=True))
-        if not convs:
-            continue
-        pairs.append(
-            {
-                "sample_id": f"dpo_review::{sid}::{m['id']}",
-                "conversations": convs,
-                "chosen": to_sharegpt(m, override_thinking=new_think)[0],
-                "rejected": to_sharegpt(m, override_thinking=raw_think)[0],
-                "metadata": {
-                    "source": "review_rewrite",
-                    "reason": ",".join(raw_pathos) if raw_pathos else "cot_conciseness_rewrite",
-                    "session_id": sid,
-                    "project_group": project,
-                    "split": split,
-                    "model": model,
-                    "msg_id": m["id"],
-                    "pathologies": raw_pathos,
-                    "rejected_think_len": len(raw_think),
-                    "chosen_think_len": len(new_think),
-                },
-            }
-        )
-    return pairs
+def _target(msg: Dict[str, Any], overrides: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
+    return to_sharegpt(msg, override_thinking=admission.target_thinking(msg, overrides))[0]
 
 
-def evaluate_session_synthesis(
-    rec: Dict[str, Any],
-    annotation: Dict[str, Any],
-    cfg: Dict[str, Any],
-    split: str = "train",
-) -> Dict[str, Any]:
-    """计算单条黄金会话在 Stage 3 的合成门控、每步去向审计与生成的窗口样本。"""
-    scfg = cfg["synth"]
-    window_turns = int(scfg.get("window_turns", 8))
-    sft_labels = set(scfg.get("sft_labels", ["positive"]))
-    weights = scfg.get("weights", {})
-    max_think_chars = int(cfg["gold"].get("max_thinking_chars", 2400))
-    max_think_target = int(cfg["gold"].get("target_thinking_chars", 1600))
+# ---------------------------------------------------------------------------
+# 剪枝 DPO 依赖检查
+# ---------------------------------------------------------------------------
 
-    sid = rec["session_id"]
-    label = rec.get("label", "pending")
-    project = rec.get("project_group", "unknown")
-    cwd = rec.get("cwd", "")
-    model = rec.get("dominant_model") or "unknown"
-    msgs: List[Dict[str, Any]] = rec.get("messages", [])
+_HEX_RE = re.compile(r"\b(?:0x[0-9a-fA-F]{4,}|(?=[0-9a-fA-F]*\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{4,})\b")
+_NUM_RE = re.compile(r"(?<![\w.])\d{4,}(?![\w])")
+_PATH_RE = re.compile(r"[^\s'\"`<>|,;()\[\]{}]*[/\\][^\s'\"`<>|,;()\[\]{}]+")
+_TICK_RE = re.compile(r"`([^`\s]{6,})`")
+
+
+def _norm_text(s: str) -> str:
+    return str(s or "").replace("\\\\", "\\")
+
+
+def _strings(obj: Any) -> Iterable[str]:
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _strings(v)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from _strings(v)
+    elif obj is not None:
+        yield str(obj)
+
+
+def dependency_tokens(text: str) -> Set[str]:
+    """可追溯的「事实型」token：≥4 位 hex、≥4 位数字、含 / 或 \\ 的路径、≥6 字符的反引号标识符。"""
+    text = _norm_text(text)
+    toks: Set[str] = set()
+    toks |= {m.group(0).lower() for m in _HEX_RE.finditer(text)}
+    toks |= set(_NUM_RE.findall(text))
+    for p in _PATH_RE.findall(text):
+        p = p.strip(".:")
+        if len(p) >= 4 and re.search(r"[A-Za-z0-9]", p):
+            toks.add(p)
+    toks |= set(_TICK_RE.findall(text))
+    return toks
+
+
+def _contains(haystack: str, tok: str) -> bool:
+    return tok.lower() in haystack.lower()
+
+
+def pruned_dependency(pruned_results: str, chosen_text: str, prompt_text: str, pruned_args: str = "") -> List[str]:
+    """被删步工具输出里新出现、chosen 用到、prompt 里却没有的 token（chosen_depends_on_pruned 的证据）。
+    被删步自己参数里的 token 不算：修正后的命令复用同一路径/参数是正常的，不是信息泄漏。"""
+    chosen_n, prompt_n, args_n = _norm_text(chosen_text), _norm_text(prompt_text), _norm_text(pruned_args)
+    hits = [t for t in dependency_tokens(pruned_results)
+            if _contains(chosen_n, t) and not _contains(prompt_n, t) and not _contains(args_n, t)]
+    return sorted(hits)[:20]
+
+
+def _tool_calls_of_value(value: str) -> List[Dict[str, Any]]:
+    out = []
+    for raw in re.findall(r"<tool_call>\s*([\s\S]*?)\s*</tool_call>", value or ""):
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            out.append({"name": obj.get("name"), "arguments": obj.get("arguments", {})})
+    return out
+
+
+def _calls_key(calls: List[Dict[str, Any]]) -> str:
+    return json.dumps([{"name": c.get("name"), "arguments": c.get("arguments", {})} for c in calls],
+                      ensure_ascii=False, sort_keys=True)
+
+
+# ---------------------------------------------------------------------------
+# 样本构造
+# ---------------------------------------------------------------------------
+
+def _reason_key(why: str) -> str:
+    """漏斗计数键：病态原因合并成 pathology（组合太多），其余保留完整原因。"""
+    return "pathology" if why.startswith("pathology:") else why
+
+
+def _finish(sample: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """规范化 + 契约 + tier + content_hash（DPO 复核 swap 之后需重新调用）。"""
+    md = sample["metadata"]
+    sample["conversations"] = contract.normalize_conversation(sample.get("conversations") or [])
+    issues = (contract.validate_dpo(sample, cfg, check_length=False) if md["kind"] == "dpo"
+              else contract.validate_sft(sample, cfg))
+    md["contract"] = issues
+    md["contract_failed"] = contract.has_error(issues)
+    reasons = [r for r in md.get("must_reasons", []) if r != "contract_warn"]
+    if contract.has_warn(issues):
+        reasons.append("contract_warn")
+    md["must_reasons"] = reasons
+    md["tier"] = "must" if reasons else "sampled"
+    md["content_hash"] = content_hash(sample)
+    return sample
+
+
+def _base_meta(kind: str, sample_id: str, gate: Dict[str, Any]) -> Dict[str, Any]:
+    reasons = []
+    if kind == "dpo":
+        reasons.append("dpo")
+    if gate.get("must_review"):
+        reasons.append("needs_human")
+    return {
+        "sample_id": sample_id,
+        "kind": kind,
+        "session_id": gate["session_id"],
+        "project_group": gate.get("project_group") or "unknown",
+        "split": gate["split"],
+        "label": gate.get("label"),
+        "subsegment": gate.get("subsegment"),
+        "tier": "must" if reasons else "sampled",
+        "must_reasons": reasons,
+    }
+
+
+def build_sft(rec: Dict[str, Any], gate: Dict[str, Any], overrides: Dict[str, Dict[str, Any]],
+              cfg: Dict[str, Any], tools: str) -> Tuple[List[Dict[str, Any]], Counter, List[Dict[str, Any]]]:
+    """返回 (样本, 步级原因计数, 每步去向)。会话 sft_ok=False 时只记录去向，不产样本。"""
+    window_turns = int(cfg["synth"].get("window_turns", 8))
+    msgs: List[Dict[str, Any]] = rec.get("messages") or []
     sys_msg = next((m for m in msgs if m["role"] == "system"), None)
     root_msg = next((m for m in msgs if m["role"] == "user"), None)
-
-    effective = curation.resolve(annotation, cfg)
-    eff_state = effective["state"]
-    rewrites: Dict[str, str] = effective["rewrites"]
-    excluded = set(effective["excluded"])
-    # judge 在 step 级直接判定 exclude 的步（跨目录偷看等）：此前未接线，等于白判
-    excluded |= {m.get("id") for m in msgs
-                 if m.get("role") == "assistant" and m.get("excluded")}
-    human_kept = set(effective.get("kept") or [])
-
-    sub_ranges = _subsegment_ranges(sid, cfg)
-    in_sft_label = label in sft_labels
-    blocked_by_review = eff_state not in curation.IN_SFT
-    # 模型质量报告否决：需要整条重写 / 判定丢弃 -> 不值得训练，直接报告不产样本
-    mrep = rec.get("model_report") or {}
-    model_block = bool(mrep.get("needs_wholesale_rewrite")) or (mrep.get("verdict") == "discard")
-
-    # 完整轨迹仅在属于 sft_labels 且未被复核阻断时产出
-    full_sft_allowed = in_sft_label and not blocked_by_review and not model_block
-    # 单步窗口：允许完整 SFT 会话，或命中 sft_allow_subsegments 白名单子段且未被人工显式驳回的会话
-    subsegment_only = (not full_sft_allowed) and bool(sub_ranges) and (eff_state != "rejected") and not model_block
-
-    drop_calls = {
-        tc.get("id")
-        for m in msgs
-        if m.get("role") == "assistant" and m.get("id") in excluded
-        for tc in (m.get("tool_calls") or [])
-        if tc.get("id")
-    }
-
-    def _kept_msg(m: Dict[str, Any]) -> bool:
-        if m.get("role") == "assistant" and m.get("id") in excluded:
-            return False
-        if m.get("role") == "tool" and m.get("tool_call_id") in drop_calls:
-            return False
-        return True
-
+    kept_fn = _context_filter(msgs, overrides)
+    hl = {h.get("msg_id"): h for h in ((rec.get("model_report") or {}).get("highlights") or [])}
     asst_idx = [i for i, m in enumerate(msgs) if m["role"] == "assistant"]
-    total = len(asst_idx)
 
-    step_audits: List[Dict[str, Any]] = []
-    windows_sgpt: List[Dict[str, Any]] = []
-    windows_oai: List[Dict[str, Any]] = []
-
-    funnel = {
-        "raw_steps": int(rec.get("stats", {}).get("raw_steps", total)),
-        "gold_steps": total,
-        "admitted_steps": 0,
-        "rescued_steps": 0,
-        "human_kept_steps": 0,
-        "excluded_steps": 0,
-        "pathology_dropped": 0,
-        "synthesized_dropped": 0,
-        "empty_dropped": 0,
-        "blocked_or_subsegment_dropped": 0,
-        "weighted_steps": 0,
-    }
-
-    tools_str = _tools_json(msgs)
-    tools_obj = json.loads(tools_str)
-
+    samples: List[Dict[str, Any]] = []
+    reasons: Counter = Counter()
+    fates: List[Dict[str, Any]] = []
     for rank, idx in enumerate(asst_idx):
         m = msgs[idx]
-        mid = m["id"]
         step_no = rank + 1
-
-        raw_think = m.get("raw_thinking") or m.get("thinking") or ""
-        thinking = m.get("thinking") or ""
-        is_rewritten = mid in rewrites
-        if is_rewritten:
-            thinking = rewrites[mid]
-        elif len(thinking) > max_think_chars:
-            thinking = compact_thinking(thinking, max_think_target)
-
-        raw_q = m.get("raw_quality") or m.get("quality") or {}
-        eff_q = evaluate_effective_step(m, cwd, override_thinking=thinking, max_think_chars=4500)
-
-        hl_map = {h.get("msg_id"): h for h in (mrep.get("highlights") or [])}
-        if mid in hl_map:
-            stage_name, weight = "highlight", int(hl_map[mid].get("weight", 2))
-        elif mid and mid == mrep.get("closing_msg_id"):
-            stage_name, weight = "closing", int(weights.get("closing", 3))
-        elif mid and mid == mrep.get("opening_msg_id"):
-            stage_name, weight = "opening", int(weights.get("opening", 3))
-        elif rank < 3:
-            stage_name, weight = "opening", int(weights.get("opening", 3))
-        elif rank >= max(3, total - 3):
-            stage_name, weight = "closing", int(weights.get("closing", 3))
-        elif len(m.get("tool_calls", [])) >= 2 or "script_verification" in eff_q.get("strengths", []) or any(
-            tc["name"] in ("write", "edit") for tc in m.get("tool_calls", [])
-        ):
-            stage_name, weight = "key_decision", int(weights.get("key_decision", 2))
+        if not gate["sft_ok"]:
+            ok, why = False, f"session:{gate['state']}"
         else:
-            stage_name, weight = "routine", int(weights.get("routine", 1))
+            ok, why = admission.step_target_gate(m, gate, overrides, cfg, step_no)
+        if ok:
+            history, conv = _fit_sft(msgs, idx, m, window_turns, sys_msg, root_msg, kept_fn, overrides, cfg)
+            if not history:
+                ok, why = False, "empty_context_history"
+        reasons[_reason_key(why)] += 1
+        fates.append({"step": step_no, "msg_id": m.get("id"), "ok": ok, "reason": why})
+        if not ok:
+            continue
+        sid = gate["session_id"]
+        sample_id = f"sft::{sid}::{m['id']}"
+        md = _base_meta("sft", sample_id, gate)
+        if why == "human_edited":
+            md["must_reasons"].append("human_edited")
+        if "state_folded" in (m.get("flags") or []):
+            md["must_reasons"].append("state_folded")
+        md["origin"] = {
+            "msg_id": m.get("id"),
+            "step_rank": step_no,
+            "total_steps": len(asst_idx),
+            "admit_reason": why,
+            "judge_reason": m.get("judge_reason") or m.get("exclude_reason") or "",
+            "flags": m.get("flags") or [],
+            "think_len": len(admission.target_thinking(m, overrides)),
+            "raw_quality_score": (m.get("raw_quality") or {}).get("score"),
+            "highlight": (hl.get(m.get("id")) or {}).get("why"),
+            "gate_state": gate["state"],
+        }
+        md["origin"]["context_steps"] = sum(1 for h in history if h.get("role") == "assistant")
+        sample = {
+            "sample_id": sample_id,
+            "conversations": conv,
+            "tools": tools,
+            "metadata": md,
+        }
+        samples.append(_finish(sample, cfg))
+    return samples, reasons, fates
 
-        status = "dropped"
-        reason = ""
 
-        if not full_sft_allowed and not subsegment_only:
-            reason = ("model_discard:" + str(mrep.get("verdict") or "needs_wholesale_rewrite")) if model_block else (
-                f"session_blocked:{eff_state}" if in_sft_label else f"label_excluded:{label}")
-            funnel["blocked_or_subsegment_dropped"] += 1
-        elif subsegment_only and not any(s <= step_no <= e for s, e in sub_ranges):
-            reason = "outside_subsegment_whitelist"
-            funnel["blocked_or_subsegment_dropped"] += 1
-        elif mid in excluded:
-            reason = "excluded_by_review"
-            funnel["excluded_steps"] += 1
-        elif not (thinking or "").strip():
-            reason = "empty_thinking"
-            funnel["empty_dropped"] += 1
-        elif "thinking_synthesized" in (m.get("flags") or []) and not is_rewritten and mid not in human_kept:
-            reason = "synthesized_thinking_unverified"
-            funnel["synthesized_dropped"] += 1
-        elif mid in human_kept:
-            status = "admitted"
-            reason = "rescued_by_human_edit" if (is_rewritten and not raw_q.get("is_clean", True)) else "human_kept"
-            funnel["human_kept_steps"] += 1
-            if not raw_q.get("is_clean", True):
-                funnel["rescued_steps"] += 1
-        elif eff_q.get("is_clean"):
-            if subsegment_only and len(thinking.strip()) < 80:
-                reason = "subsegment_thinking_too_short"
-                funnel["empty_dropped"] += 1
-            else:
-                status = "admitted"
-                if eff_q.get("rescued") or (is_rewritten and not raw_q.get("is_clean", True)):
-                    reason = "rescued_by_rewrite"
-                    funnel["rescued_steps"] += 1
-                elif subsegment_only:
-                    reason = "whitelisted_subsegment"
-                elif is_rewritten:
-                    reason = "clean_rewritten"
-                else:
-                    reason = "clean_gold"
-        else:
-            reason = "pathology:" + ",".join(eff_q.get("pathologies", ["unknown"]))
-            funnel["pathology_dropped"] += 1
+def _fit_sft(msgs, idx, target_msg, window_turns, sys_msg, root_msg, kept_fn, overrides, cfg):
+    """超出 cutoff 时逐步缩小历史窗口（保留 system + 根任务），而不是把超长样本交给审核再在发布时丢弃。"""
+    cutoff = contract._cutoff(cfg, "sft")
+    tools_len = len(_tools_json())
+    turns = window_turns
+    while True:
+        history = _build_anchored_history(msgs, idx, turns, sys_msg, root_msg, kept_fn)
+        if not history:
+            return history, []
+        conv = _prompt(history) + [_target(target_msg, overrides)]
+        if turns <= 2 or contract.est_tokens(contract._chars(conv) + tools_len, cfg) <= cutoff:
+            return history, conv
+        turns -= 2
 
-        if status == "admitted":
-            cleaned = _build_anchored_history(msgs, idx, window_turns, sys_msg, root_msg, _kept_msg)
-            if not cleaned:
-                status = "dropped"
-                reason = "empty_context_history"
-                funnel["empty_dropped"] += 1
-            else:
-                funnel["admitted_steps"] += 1
-                funnel["weighted_steps"] += weight
-                step_id = f"step::{sid}::{mid}"
-                prompt_sgpt: List[Dict[str, str]] = []
-                for h in cleaned:
-                    prompt_sgpt.extend(to_sharegpt(h, strip_thinking=True))
-                prompt_oai = [to_openai(h, strip_thinking=True) for h in cleaned]
 
-                step_meta = {
-                    "sample_id": step_id,
-                    "session_id": sid,
-                    "project_group": project,
-                    "split": split,
-                    "model": model,
-                    "root_task": (root_msg or {}).get("content", "")[:160],
-                    "msg_id": mid,
-                    "step_rank": step_no,
-                    "total_steps": total,
-                    "stage": stage_name,
-                    "sample_weight": weight,
-                    "admit_reason": reason,
-                    "rewritten": is_rewritten,
-                    "quality_score": eff_q.get("score"),
-                    "raw_quality_score": raw_q.get("score"),
-                    "resolved_pathologies": eff_q.get("resolved_pathologies", []),
-                    "strengths": eff_q.get("strengths", []),
-                }
-                target_sgpt = to_sharegpt(m, override_thinking=thinking)[0]
-                windows_sgpt.append(
-                    {
-                        "sample_id": step_id,
-                        "conversations": prompt_sgpt + [target_sgpt],
-                        "tools": tools_str,
-                        "metadata": step_meta,
-                    }
-                )
-                windows_oai.append(
-                    {
-                        "sample_id": step_id,
-                        "messages": prompt_oai + [to_openai(m, override_thinking=thinking)],
-                        "tools": tools_obj,
-                        "metadata": step_meta,
-                    }
-                )
-
-        step_audits.append(
-            {
-                "step_rank": step_no,
-                "msg_id": mid,
-                "stage": stage_name,
-                "weight": weight,
-                "status": status,
-                "reason": reason,
-                "rewritten": is_rewritten,
-                "flags": m.get("flags") or [],
-                "raw_score": raw_q.get("score", 100.0),
-                "eff_score": eff_q.get("score", 100.0),
-                "raw_pathologies": raw_q.get("pathologies", []),
-                "eff_pathologies": eff_q.get("pathologies", []),
-                "resolved_pathologies": eff_q.get("resolved_pathologies", []),
-                "think_len_raw": len(raw_think),
-                "think_len_eff": len(thinking),
-                "tools": [tc.get("name", "") for tc in m.get("tool_calls", [])],
-                "gist": (thinking or m.get("text") or "").strip().split("\n")[0][:120],
-            }
-        )
-
-    gold_traj: Optional[Dict[str, Any]] = None
-    if full_sft_allowed:
-        kept_msgs = [m for m in msgs if _kept_msg(m)]
-        kept_asst_count = sum(1 for m in kept_msgs if m.get("role") == "assistant")
-        if kept_asst_count > 0:
-            gold_traj = {
-                "sample_id": f"traj::{sid}",
-                "conversations": conversation(kept_msgs, "sharegpt", strip_thinking=False, override=rewrites),
-                "tools": tools_str,
-                "metadata": {
-                    "sample_id": f"traj::{sid}",
-                    "session_id": sid,
-                    "project_group": project,
-                    "split": split,
-                    "label": label,
-                    "model": model,
-                    "assistant_steps": kept_asst_count,
-                    "rewritten_steps": len(rewrites),
-                    "excluded_steps": len(excluded),
-                },
-            }
-
+def _pruned_info(pair: Dict[str, Any], reject_rows: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    md = pair.get("metadata") or {}
+    ps = md.get("pruned_step")
+    if isinstance(ps, dict):
+        return ps
+    rid = md.get("rejected_msg_id")
+    row = reject_rows.get(str(rid)) or {}
     return {
-        "session_id": sid,
-        "label": label,
-        "project_group": project,
-        "split": split,
-        "model": model,
-        "effective_state": eff_state,
-        "model_report": mrep or None,
-        "model_block": model_block,
-        "full_sft_allowed": full_sft_allowed,
-        "subsegment_only": subsegment_only,
-        "subsegment_ranges": sub_ranges,
-        "funnel": funnel,
-        "step_audits": step_audits,
-        "gold_traj": gold_traj,
-        "windows_sgpt": windows_sgpt,
-        "windows_oai": windows_oai,
+        "msg_id": rid,
+        "reason": md.get("reason"),
+        "tool_calls": _tool_calls_of_value(str((pair.get("rejected") or {}).get("value", ""))),
+        "results": row.get("error_output") or "",
     }
 
 
-def preview_session_synthesis(sid: str, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """供前端实时预览某条黄金会话在 Stage 3 中的入库漏斗与每步命运。"""
-    cfg = cfg or load_config()
-    dirs = stage_dirs(cfg)
-    gold_index = load_index(dirs["gold"] / "index.json")
-    entry = (gold_index.get("sessions") or {}).get(sid)
-    if not entry:
-        raise KeyError(f"黄金会话不存在: {sid}")
-    rows = read_jsonl(Path(entry["gold_file"]))
-    if not rows:
-        raise RuntimeError(f"黄金文件为空: {entry['gold_file']}")
-    rec = rows[0]
-    ann = read_json(Path(entry.get("annotation_file", "")), default={}) or {}
-    split_map = _pick_split([r.get("project_group", "unknown") for r in gold_index["sessions"].values()], cfg)
-    split = split_map.get(entry.get("project_group", "unknown"), "train")
-    res = evaluate_session_synthesis(rec, ann, cfg, split=split)
-    return {
-        "session_id": sid,
-        "effective_state": res["effective_state"],
-        "full_sft_allowed": res["full_sft_allowed"],
-        "subsegment_only": res["subsegment_only"],
-        "subsegment_ranges": res["subsegment_ranges"],
-        "funnel": res["funnel"],
-        "step_audits": res["step_audits"],
-    }
+def build_pruned_dpo(rec: Dict[str, Any], gate: Dict[str, Any], overrides: Dict[str, Dict[str, Any]],
+                     pairs: List[Dict[str, Any]], reject_rows: Dict[str, Dict[str, Any]],
+                     cfg: Dict[str, Any], tools: str) -> Tuple[List[Dict[str, Any]], Counter]:
+    msgs: List[Dict[str, Any]] = rec.get("messages") or []
+    window_turns = int(cfg["synth"].get("window_turns", 8))
+    sys_msg = next((m for m in msgs if m["role"] == "system"), None)
+    root_msg = next((m for m in msgs if m["role"] == "user"), None)
+    kept_fn = _context_filter(msgs, overrides)
+    pos = {m.get("id"): i for i, m in enumerate(msgs)}
+    asst = [m for m in msgs if m["role"] == "assistant"]
+    by_id = {m.get("id"): (i + 1, m) for i, m in enumerate(asst)}
+    out: List[Dict[str, Any]] = []
+    drops: Counter = Counter()
+    for pair in pairs:
+        pmd = pair.get("metadata") or {}
+        if not gate["chosen_ok"]:
+            drops[f"session:{gate['state']}"] += 1
+            continue
+        hit = by_id.get(pmd.get("chosen_msg_id"))
+        if not hit:
+            drops["chosen_missing"] += 1
+            continue
+        step_no, cm = hit
+        ok, why = admission.step_target_gate(cm, gate, overrides, cfg, step_no)
+        if not ok:
+            drops[f"chosen_gate:{_reason_key(why)}"] += 1
+            continue
+        rejected = dict(pair.get("rejected") or {})
+        if not rejected.get("value"):
+            drops["rejected_missing"] += 1
+            continue
+        chosen = _target(cm, overrides)
+        # prompt 与 chosen 步的 SFT 窗口同源（gold 历史），不用 stage2 旧对里按原始轨迹拼的 prompt
+        history = _build_anchored_history(msgs, pos[cm.get("id")], window_turns, sys_msg, root_msg, kept_fn)
+        if not history:
+            drops["empty_context_history"] += 1
+            continue
+        conv = _prompt(history)
+        ps = _pruned_info(pair, reject_rows)
+        rejected_calls = ps.get("tool_calls") or _tool_calls_of_value(str(rejected.get("value", "")))
+        chosen_calls = [{"name": tc.get("name"), "arguments": tc.get("arguments", {})}
+                        for tc in (cm.get("tool_calls") or [])]
+        if chosen_calls and _calls_key(chosen_calls) == _calls_key(rejected_calls):
+            drops["same_tool_calls"] += 1
+            continue
+        pruned_args = "\n".join(_strings([c.get("arguments") for c in rejected_calls]))
+        chosen_text = "\n".join([admission.target_thinking(cm, overrides)] + list(_strings(
+            [c.get("arguments") for c in chosen_calls])))
+        prompt_text = "\n".join(str(c.get("value", "")) for c in conv)
+        dep = pruned_dependency(str(ps.get("results") or ""), chosen_text, prompt_text, pruned_args)
+        if dep:
+            drops["chosen_depends_on_pruned"] += 1
+            continue
+        sid = gate["session_id"]
+        sample_id = f"dpo::{sid}::pruned::{pmd.get('rejected_msg_id')}"
+        md = _base_meta("dpo", sample_id, gate)
+        if why == "human_edited":
+            md["must_reasons"].append("human_edited")
+        md["origin"] = {
+            "dpo_source": "stage2_pruned",
+            "dpo_reason": pmd.get("reason") or "",
+            "msg_id": cm.get("id"),
+            "chosen_msg_id": cm.get("id"),
+            "rejected_msg_id": pmd.get("rejected_msg_id"),
+            "admit_reason": why,
+            "judge_reason": cm.get("judge_reason") or "",
+            "pruned_step": {
+                "msg_id": ps.get("msg_id"),
+                "reason": ps.get("reason"),
+                "tools": [{"name": c.get("name"),
+                           "args": json.dumps(c.get("arguments", {}), ensure_ascii=False)[:400]}
+                          for c in rejected_calls],
+                "results": str(ps.get("results") or "")[:1500],
+            },
+            "gate_state": gate["state"],
+        }
+        sample = {"sample_id": sample_id, "conversations": conv, "chosen": chosen, "rejected": rejected,
+                  "tools": tools, "metadata": md}
+        out.append(_finish(sample, cfg))
+    return out, drops
 
 
-def run(force: bool = False, log=print, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def build_negative_dpo(rec: Dict[str, Any], gate: Dict[str, Any], overrides: Dict[str, Dict[str, Any]],
+                       cfg: Dict[str, Any], tools: str) -> List[Dict[str, Any]]:
+    """反例会话病态步 -> DPO（默认关闭）。chosen 只能是人工手改的 thinking（绝不用脚本压缩文本），rejected 为原文。"""
+    if not gate["rejected_ok"]:
+        return []
+    window_turns = int(cfg["synth"].get("window_turns", 8))
+    min_chars = int((cfg["synth"].get("dpo") or {}).get("min_thinking_chars", 80))
+    msgs: List[Dict[str, Any]] = rec.get("messages") or []
+    sys_msg = next((m for m in msgs if m["role"] == "system"), None)
+    root_msg = next((m for m in msgs if m["role"] == "user"), None)
+    kept_fn = _context_filter(msgs, overrides)
+    out: List[Dict[str, Any]] = []
+    for idx, m in enumerate(msgs):
+        if m.get("role") != "assistant":
+            continue
+        edited = ((overrides or {}).get(m.get("id")) or {}).get("edited_text")
+        raw = admission.raw_thinking(m)
+        bad = [p for p in ((m.get("raw_quality") or {}).get("pathologies") or [])
+               if p in ("over_rumination_length", "over_rumination_doubt_loop", "mental_hex_checkmark")]
+        if not edited or not bad or len(raw) < min_chars or edited.strip() == raw.strip():
+            continue
+        history = _build_anchored_history(msgs, idx, window_turns, sys_msg, root_msg, kept_fn)
+        if not history:
+            continue
+        sample_id = f"dpo::{gate['session_id']}::negative::{m['id']}"
+        md = _base_meta("dpo", sample_id, gate)
+        md["must_reasons"].append("human_edited")
+        md["origin"] = {"dpo_source": "negative_step", "dpo_reason": ",".join(bad), "msg_id": m.get("id"),
+                        "admit_reason": "human_edited", "gate_state": gate["state"]}
+        sample = {"sample_id": sample_id, "conversations": _prompt(history),
+                  "chosen": to_sharegpt(m, override_thinking=edited)[0],
+                  "rejected": to_sharegpt(m, override_thinking=raw)[0],
+                  "tools": tools, "metadata": md}
+        out.append(_finish(sample, cfg))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# DPO 复核（judge.review_dpo：good 保留 / swap 互换 / drop、review_failed 删除）
+# ---------------------------------------------------------------------------
+
+def review_dpo(dpo: List[Dict[str, Any]], cfg: Dict[str, Any], skip: bool, log=print
+               ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    stats = {"enabled": not skip, "checked": 0, "good": 0, "swapped": 0, "dropped": 0, "review_failed": 0,
+             "skipped": 0}
+    reviewable = [s for s in dpo if not s["metadata"].get("contract_failed")]
+    if skip:
+        for s in dpo:
+            s["metadata"]["origin"]["dpo_review"] = "skipped"
+            if "dpo_unreviewed" not in s["metadata"]["must_reasons"]:
+                s["metadata"]["must_reasons"].append("dpo_unreviewed")
+            _finish(s, cfg)
+        stats["skipped"] = len(dpo)
+        return dpo, stats
+    payload = [{"sample_id": s["metadata"]["sample_id"], "conversations": s["conversations"],
+                "chosen": s["chosen"], "rejected": s["rejected"],
+                "metadata": {"reason": s["metadata"]["origin"].get("dpo_reason")}} for s in reviewable]
+    verdicts = judge.review_dpo(payload, cfg=cfg, log=log) if payload else {}
+    stats["checked"] = len(payload)
+    reviewed_ids = {p["sample_id"] for p in payload}
+    kept: List[Dict[str, Any]] = []
+    for s in dpo:
+        sid = s["metadata"]["sample_id"]
+        if sid not in reviewed_ids:
+            kept.append(s)
+            continue
+        v = verdicts.get(sid) or {}
+        kind = v.get("verdict") or "good"
+        origin = s["metadata"]["origin"]
+        origin["dpo_review"] = kind
+        origin["dpo_review_reason"] = v.get("reason", "")
+        if kind in ("drop", "review_failed"):
+            stats["dropped" if kind == "drop" else "review_failed"] += 1
+            continue
+        if kind == "swap":
+            s["chosen"], s["rejected"] = s["rejected"], s["chosen"]
+            stats["swapped"] += 1
+            _finish(s, cfg)
+        else:
+            stats["good"] += 1
+        kept.append(s)
+    return kept, stats
+
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+def _apply_split_issues(samples: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    issues = contract.validate_split(samples)
+    by_id: Dict[str, List[Dict[str, Any]]] = {}
+    for i in issues:
+        by_id.setdefault(str(i.get("sample_id")), []).append({k: i[k] for k in ("code", "level", "msg")})
+    for s in samples:
+        extra = by_id.get(s["metadata"]["sample_id"])
+        if extra:
+            s["metadata"]["contract"] = list(s["metadata"].get("contract") or []) + extra
+            s["metadata"]["contract_failed"] = contract.has_error(s["metadata"]["contract"])
+    return issues
+
+
+def run(force: bool = False, log=print, cfg: Optional[Dict[str, Any]] = None,
+        no_llm: Optional[bool] = None) -> Dict[str, Any]:
+    """no_llm=True（或 synth.dpo_review=false / judge 关闭）时跳过 DPO 模型复核，不调用任何模型。"""
     cfg = cfg or load_config()
     dirs = stage_dirs(cfg)
     gold_index = load_index(dirs["gold"] / "index.json")
     if not gold_index["sessions"]:
         raise RuntimeError("stage2 未产出数据，请先运行 stage2")
-
-    train_root = dirs["train"]
-    train_root.mkdir(parents=True, exist_ok=True)
     scfg = cfg["synth"]
-    dcfg = scfg.get("dpo", {})
-    fcfg = scfg.get("formats", {"sharegpt": True, "openai": True})
-    window_turns = int(scfg.get("window_turns", 8))
-
+    dcfg = scfg.get("dpo") or {}
+    tools = _tools_json()
     records = gold_index["sessions"]
-    split_map = _pick_split([r.get("project_group", "unknown") for r in records.values()], cfg)
+    split_map = admission.split_map([r.get("project_group", "unknown") for r in records.values()], cfg)
 
-    gold_trajs: List[Dict[str, Any]] = []
-    step_pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-    dpo_pairs: List[Dict[str, Any]] = []
-    diagnostics: List[Dict[str, Any]] = []
-    session_funnels: Dict[str, Any] = {}
-
-    # 1) stage2 产出的天然 DPO 对
-    if dcfg.get("from_pruned_steps", True):
-        for pair in read_jsonl(dirs["gold"] / "dpo_pairs.jsonl"):
-            pair["metadata"]["split"] = split_map.get(pair["metadata"].get("project_group"), "train")
-            dpo_pairs.append(pair)
-
-    stage_counts = Counter()
-    review_counts = Counter()
-    project_counts = Counter()
-    model_counts = Counter()
-    admit_reason_counts = Counter()
-    drop_reason_counts = Counter()
+    sft: List[Dict[str, Any]] = []
+    dpo: List[Dict[str, Any]] = []
+    sessions_funnel: Dict[str, Any] = {}
+    gate_states: Counter = Counter()
+    step_reasons: Counter = Counter()
+    dpo_drops: Counter = Counter()
 
     for sid, entry in sorted(records.items()):
-        label = entry.get("label", "pending")
-        project = entry.get("project_group", "unknown")
-        split = split_map.get(project, "train")
-        gold_file = Path(entry["gold_file"])
-        rows = read_jsonl(gold_file)
+        rows = read_jsonl(Path(entry["gold_file"]))
         if not rows:
             continue
         rec = rows[0]
-        msgs: List[Dict[str, Any]] = rec["messages"]
-        model = rec.get("dominant_model") or entry.get("dominant_model") or "unknown"
-        sys_msg = next((m for m in msgs if m["role"] == "system"), None)
-        root_msg = next((m for m in msgs if m["role"] == "user"), None)
+        ann = read_json(Path(entry.get("annotation_file", "")), default={}) or {}
+        split = split_map.get(entry.get("project_group", "unknown"), "train")
+        gate = admission.session_gate(entry, ann, cfg, split)
+        overrides = admission.overrides_from_ann(ann)
+        gate_states[gate["state"]] += 1
 
-        annotation = read_json(Path(entry.get("annotation_file", "")), default={}) or {}
-        eval_res = evaluate_session_synthesis(rec, annotation, cfg, split=split)
-        eff_state = eval_res["effective_state"]
-        review_counts[eff_state] += 1
+        s_sft, reasons, fates = build_sft(rec, gate, overrides, cfg, tools)
+        step_reasons.update(reasons)
+        sft.extend(s_sft)
 
-        # 诊断库（全部标签）
-        sess_diags = read_jsonl(Path(entry.get("diag_file", ""))) if entry.get("diag_file") else []
-        for diag in sess_diags:
-            diag["split"] = split
-            diagnostics.append(diag)
+        s_dpo: List[Dict[str, Any]] = []
+        drops: Counter = Counter()
+        if dcfg.get("from_pruned_steps", True) and entry.get("dpo_file"):
+            pairs = read_jsonl(Path(entry["dpo_file"]))
+            reject_rows = {str(r.get("rejected_msg_id")): r
+                           for r in (read_jsonl(Path(entry["reject_file"])) if entry.get("reject_file") else [])}
+            got, drops = build_pruned_dpo(rec, gate, overrides, pairs, reject_rows, cfg, tools)
+            s_dpo.extend(got)
+        if dcfg.get("from_negative_steps", False):
+            s_dpo.extend(build_negative_dpo(rec, gate, overrides, cfg, tools))
+        dpo_drops.update(drops)
+        dpo.extend(s_dpo)
 
-        # DPO 来源 2：黄金复核改写对（正例/待定会话中模型重写或人工精修）
-        effective_obj = curation.resolve(annotation, cfg)
-        sess_review_dpos: List[Dict[str, Any]] = []
-        if dcfg.get("from_review_rewrites", True) and effective_obj["rewrites"]:
-            sess_review_dpos = _review_rewrite_dpo(
-                msgs,
-                effective_obj["rewrites"],
-                set(effective_obj["excluded"]),
-                sys_msg,
-                root_msg,
-                window_turns,
-                sid,
-                project,
-                split,
-                model,
-            )
-            dpo_pairs.extend(sess_review_dpos)
-
-        # DPO 来源 3：反例会话病态步启发式压缩对
-        sess_neg_dpos: List[Dict[str, Any]] = []
-        if label == "negative" and dcfg.get("from_negative_steps", True):
-            sess_neg_dpos = _negative_dpo(
-                msgs, sys_msg, root_msg, dcfg, window_turns, sid, project, split, model
-            )
-            dpo_pairs.extend(sess_neg_dpos)
-
-        for sa in eval_res["step_audits"]:
-            if sa["status"] == "admitted":
-                admit_reason_counts[sa["reason"]] += 1
-            else:
-                drop_reason_counts[sa["reason"].split(":")[0]] += 1
-
-        session_funnels[sid] = {
-            "session_id": sid,
-            "label": label,
-            "project_group": project,
-            "model": model,
-            "split": split,
-            "effective_state": eff_state,
-            "full_sft_allowed": eval_res["full_sft_allowed"],
-            "subsegment_only": eval_res["subsegment_only"],
-            "funnel": eval_res["funnel"],
-            "dpo_pruned": int(entry.get("dpo_count", 0)),
-            "dpo_review": len(sess_review_dpos),
-            "dpo_negative": len(sess_neg_dpos),
-            "diagnostics": len(sess_diags),
+        sessions_funnel[sid] = {
+            "session_id": sid, "label": gate["label"], "project_group": gate["project_group"], "split": split,
+            "state": gate["state"], "reasons": gate["reasons"], "sft_ok": gate["sft_ok"],
+            "chosen_ok": gate["chosen_ok"], "rejected_ok": gate["rejected_ok"],
+            "must_review": gate["must_review"], "subsegment": gate["subsegment"],
+            "gold_steps": len(fates), "sft": len(s_sft), "dpo": len(s_dpo),
+            "step_reasons": dict(reasons), "dpo_drops": dict(drops),
         }
+        stepcat.emit(log, "s3.gate", None, None, f"{sid[:8]} {gate['state']}")
+        log(f"[stage3] {sid[:8]} {gate['label']:<8} {gate['project_group']:<22} {split:<5} "
+            f"{gate['state']:<22} SFT {len(s_sft)} / DPO {len(s_dpo)}")
 
-        stepcat.emit(log, "s3.gate", None, None, f"{sid[:8]} {eval_res['effective_state']}")
-        if not eval_res["full_sft_allowed"] and not eval_res["subsegment_only"]:
-            if label in set(scfg.get("sft_labels", ["positive"])):
-                log(f"[stage3] {curation.EFFECTIVE_ZH.get(eff_state, eff_state)}，不进 SFT: {sid}")
-            continue
+    stepcat.emit(log, "s3.windows", len(sft), len(sft), f"SFT 候选 {len(sft)}")
+    stepcat.emit(log, "s3.dpo_build", len(dpo), len(dpo), f"DPO 候选 {len(dpo)}")
 
-        if eval_res["gold_traj"]:
-            gold_trajs.append(eval_res["gold_traj"])
-            model_counts[model] += 1
+    skip = bool(no_llm) or not scfg.get("dpo_review", True) or not judge.enabled(cfg)
+    dpo, review_stats = review_dpo(dpo, cfg, skip=skip, log=log)
+    stepcat.emit(log, "s3.dpo_review", len(dpo), review_stats["checked"] or len(dpo),
+                 "已跳过（未调用模型）" if skip else
+                 f"保留 {review_stats['good']} / 调换 {review_stats['swapped']} / "
+                 f"丢弃 {review_stats['dropped']} / 失败删除 {review_stats['review_failed']}")
+    log(f"[stage3] DPO 复核：{'跳过（候选保持必审并标记 dpo_unreviewed）' if skip else review_stats}")
 
-        for w_sgpt, w_oai in zip(eval_res["windows_sgpt"], eval_res["windows_oai"]):
-            st_name = w_sgpt["metadata"]["stage"]
-            stage_counts[st_name] += 1
-            project_counts[project] += 1
-            step_pairs.append((w_sgpt, w_oai))
-            if len(step_pairs) % 100 == 0:
-                stepcat.emit(log, "s3.windows", len(step_pairs), None, f"{len(step_pairs)} 条窗口")
+    allc = sft + dpo
+    split_issues = _apply_split_issues(allc)
+    for s in allc:
+        _finish_tier_only(s)
+    issues_by_sample = {s["metadata"]["sample_id"]: s["metadata"]["contract"] for s in allc}
+    contract_summary = contract.summarize(issues_by_sample)
+    stepcat.emit(log, "s3.contract", len(allc), len(allc),
+                 f"error {contract_summary['samples_with_error']} / warn {contract_summary['samples_with_warn']}")
 
-        stepcat.emit(log, "s3.traj", len(gold_trajs), None, f"{len(gold_trajs)} 条轨迹")
-        log(
-            f"[stage3] {sid[:8]} ({label:<8} {project:<18}) -> "
-            f"黄金 {eval_res['funnel']['gold_steps']} 步, 入选窗口 {eval_res['funnel']['admitted_steps']} "
-            f"(改写挽救 {eval_res['funnel']['rescued_steps']}, 排除 {eval_res['funnel']['excluded_steps']})"
-        )
+    sft.sort(key=lambda s: s["metadata"]["sample_id"])
+    dpo.sort(key=lambda s: s["metadata"]["sample_id"])
+    out_dir = dirs["train"] / "candidates"
+    n_sft = write_jsonl_atomic(out_dir / "sft.jsonl", sft)
+    n_dpo = write_jsonl_atomic(out_dir / "dpo.jsonl", dpo)
 
-    # ---- DPO 偏好对：模型复核（多模型生成的对里，风格差异/长短偏好不算正误）----
-    dpo_review_stats = {"checked": 0, "swapped": 0, "dropped": 0}
-    if dpo_pairs and judge.enabled(cfg):
-        verdicts = judge.review_dpo(dpo_pairs, cfg=cfg, log=log)
-        dpo_review_stats["checked"] = len(dpo_pairs)
-        kept_pairs = []
-        for p in dpo_pairs:
-            v = verdicts.get(p.get("sample_id")) or {}
-            kind = v.get("verdict")
-            if kind == "drop":
-                dpo_review_stats["dropped"] += 1
-                continue
-            if kind == "swap":
-                p["chosen"], p["rejected"] = p["rejected"], p["chosen"]
-                p.setdefault("metadata", {})["model_review"] = "swap"
-                dpo_review_stats["swapped"] += 1
-            if kind:
-                p.setdefault("metadata", {})["model_review"] = kind
-                p["metadata"]["model_review_reason"] = v.get("reason", "")
-            kept_pairs.append(p)
-        # 关键：把过滤结果写回，否则 drop 的偏好对仍会进训练集
-        dpo_pairs = kept_pairs
-        stepcat.emit(log, "s3.dpo_review", len(dpo_pairs), dpo_review_stats["checked"],
-                     f"调换 {dpo_review_stats['swapped']} / 丢弃 {dpo_review_stats['dropped']}")
-        log(
-            f"[judge] DPO 复核 {dpo_review_stats['checked']} 对：调换 {dpo_review_stats['swapped']}，"
-            f"丢弃 {dpo_review_stats['dropped']}，保留 {len(dpo_pairs)}"
-        )
+    def _cnt(rows: List[Dict[str, Any]], key: str) -> Dict[str, int]:
+        return dict(Counter(str(r["metadata"].get(key)) for r in rows))
 
-    # 全局打乱（跨项目混训，且保证 ShareGPT 与 OpenAI 格式严格同序）
-    if scfg.get("shuffle", True):
-        rng = random.Random(int(scfg.get("seed", 42)))
-        rng.shuffle(gold_trajs)
-        rng.shuffle(step_pairs)
-
-    stepcat.emit(log, "s3.split", len(split_map), len(split_map),
-                 " / ".join(f"{k}->{v}" for k, v in list(split_map.items())[:4]))
-    sgpt = [p[0] for p in step_pairs] if fcfg.get("sharegpt", True) else []
-    oai = [p[1] for p in step_pairs] if fcfg.get("openai", True) else []
-
-    out = {
-        "sft_gold_trajectories_sharegpt.jsonl": gold_trajs if fcfg.get("sharegpt", True) else [],
-        "sft_step_windows_sharegpt.jsonl": sgpt,
-        "sft_step_windows_openai.jsonl": oai,
-        "dpo_preference_pairs.jsonl": dpo_pairs,
-        "negative_diagnostics.jsonl": diagnostics,
-    }
-    counts = {}
-    for name, rows in out.items():
-        counts[name] = write_jsonl_atomic(train_root / name, rows)
-
-    # 物理切分：train / eval 各写一份，训练框架可直接读取，无需自行过滤
-    split_out: Dict[str, int] = {}
-    for name, rows in out.items():
-        if not rows:
-            continue
-        by_split: Dict[str, List[Dict[str, Any]]] = {"train": [], "eval": []}
-        for r in rows:
-            sp = (r.get("metadata") or {}).get("split", "train")
-            by_split.setdefault(sp, []).append(r)
-        for sp, part in by_split.items():
-            if not part:
-                continue
-            fname = f"{name[:-6]}.{sp}.jsonl"
-            split_out[fname] = write_jsonl_atomic(train_root / fname, part)
-    counts.update(split_out)
-
-    dataset_info = {
-        "pi_sft_gold_trajectories": {
-            "file_name": "sft_gold_trajectories_sharegpt.jsonl",
-            "formatting": "sharegpt",
-            "columns": {"messages": "conversations", "tools": "tools"},
-        },
-        "pi_sft_step_windows": {
-            "file_name": "sft_step_windows_sharegpt.jsonl",
-            "formatting": "sharegpt",
-            "columns": {"messages": "conversations", "tools": "tools"},
-            "tags": {
-                "role_tag": "from",
-                "content_tag": "value",
-                "user_tag": "human",
-                "assistant_tag": "gpt",
-                "system_tag": "system",
-                "observation_tag": "observation",
-            },
-        },
-        "pi_sft_step_windows_openai": {
-            "file_name": "sft_step_windows_openai.jsonl",
-            "formatting": "sharegpt",
-            "columns": {"messages": "messages", "tools": "tools"},
-            "tags": {
-                "role_tag": "role",
-                "content_tag": "content",
-                "user_tag": "user",
-                "assistant_tag": "assistant",
-                "system_tag": "system",
-                "observation_tag": "tool",
-            },
-        },
-        "pi_dpo_preference_pairs": {
-            "file_name": "dpo_preference_pairs.jsonl",
-            "ranking": True,
-            "formatting": "sharegpt",
-            "columns": {
-                "messages": "conversations",
-                "chosen": "chosen",
-                "rejected": "rejected",
-                "tools": "tools",
-            },
-            "tags": {
-                "role_tag": "from",
-                "content_tag": "value",
-                "user_tag": "human",
-                "assistant_tag": "gpt",
-                "system_tag": "system",
-                "observation_tag": "observation",
-            },
-        },
-    }
-    # 物理切分版本（train/eval 已分开，建议训练时直接用这两个）
-    _SGPT_TAGS = {
-        "role_tag": "from", "content_tag": "value", "user_tag": "human",
-        "assistant_tag": "gpt", "system_tag": "system", "observation_tag": "observation",
-    }
-    for base in ("sft_step_windows_sharegpt", "sft_gold_trajectories_sharegpt"):
-        for sp in ("train", "eval"):
-            fname = f"{base}.{sp}.jsonl"
-            if (train_root / fname).exists():
-                key = f"pi_{base.replace('_sharegpt', '')}_{sp}"
-                dataset_info[key] = {
-                    "file_name": fname,
-                    "formatting": "sharegpt",
-                    "columns": {"messages": "conversations", "tools": "tools"},
-                    "tags": dict(_SGPT_TAGS),
-                }
-    for sp in ("train", "eval"):
-        fname = f"dpo_preference_pairs.{sp}.jsonl"
-        if (train_root / fname).exists():
-            dataset_info[f"pi_dpo_preference_pairs_{sp}"] = {
-                "file_name": fname,
-                "ranking": True,
-                "formatting": "sharegpt",
-                "columns": {"messages": "conversations", "chosen": "chosen",
-                            "rejected": "rejected", "tools": "tools"},
-                "tags": dict(_SGPT_TAGS),
-            }
-    write_json_atomic(train_root / "dataset_info.json", dataset_info)
-
-    stepcat.emit(log, "s3.manifest", len(dataset_info), len(dataset_info),
-                 f"{len(dataset_info)} 个数据集登记")
-
-    stats = {
+    summary = {
+        "stage": STAGE,
         "generated_at": now_iso(),
         "config_hash": config_hash(cfg),
-        "counts": counts,
-        "split": split_map,
-        "by_project": dict(project_counts),
-        "by_stage": dict(stage_counts),
-        "by_model": dict(model_counts),
-        "admit_reasons": dict(admit_reason_counts),
-        "drop_reasons": dict(drop_reason_counts),
-        "session_funnels": session_funnels,
-        "weighted_steps": sum(int(p[0]["metadata"].get("sample_weight", 1)) for p in step_pairs),
-        "dpo_by_source": dict(Counter(p["metadata"].get("source", "?") for p in dpo_pairs)),
-        "diagnostics_by_pathology": dict(
-            Counter(p.split(":")[0] for d in diagnostics for p in d.get("pathologies", []))
-        ),
-        "label_counts": dict(Counter(r.get("label", "?") for r in records.values())),
-        "review_states": dict(review_counts),
-        "dpo_review": dpo_review_stats,
-    }
-    write_json_atomic(train_root / "stats.json", stats)
-
-    # handoff：把"怎么拿这批数据训练"写成可照做的文档 + 可直接用的训练配置
-    try:
-        ho = write_handoff(train_root, counts, stats, dataset_info, split_map, cfg)
-        kept = ho.pop("_kept", "")
-        stepcat.emit(log, "s3.handoff", 3, 3, "handoff.md / train_sft.yaml / train_dpo.yaml")
-        log(f"[stage3] handoff 已生成: {', '.join(Path(p).name for p in ho.values()) or '无（均已存在）'}")
-        if kept:
-            log(f"[stage3] handoff 保留已有文件（未覆盖，HANDOFF_FORCE=1 可强制重建）: {kept}")
-    except Exception as exc:  # noqa: BLE001
-        log(f"[stage3] handoff 生成失败: {exc}")
-
-    # 交付包：handoff + 数据集 zip，交给下游 AI 直接训练
-    try:
-        from pipeline.package import build_delivery_zip  # noqa: PLC0415
-
-        pkg = build_delivery_zip(train_root, cfg, log=log)
-        stepcat.emit(log, "s3.package", 1, 1, pkg.get("zip_name", "delivery.zip"))
-    except Exception as exc:  # noqa: BLE001
-        log(f"[stage3] 交付包生成失败: {exc}")
-
-    dump_index(
-        train_root / "index.json",
-        {
-            "_files": counts,
+        "counts": {
+            "sft": n_sft, "dpo": n_dpo, "total": n_sft + n_dpo,
+            "contract_failed": sum(1 for s in allc if s["metadata"].get("contract_failed")),
+            "by_tier": _cnt(allc, "tier"),
+            "sft_by_split": _cnt(sft, "split"), "dpo_by_split": _cnt(dpo, "split"),
+            "sft_by_tier": _cnt(sft, "tier"), "dpo_by_tier": _cnt(dpo, "tier"),
         },
-        {"stage": STAGE, "stats": stats, "last_run": now_iso()},
-    )
+        "funnel": {
+            "gate_states": dict(gate_states),
+            "step_reasons": dict(step_reasons),
+            "dpo_drops": dict(dpo_drops),
+            "sessions": sessions_funnel,
+        },
+        "contract": {**contract_summary, "split_issues": len(split_issues)},
+        "dpo_review": review_stats,
+        "split": split_map,
+        "must_reasons": dict(Counter(r for s in allc for r in s["metadata"]["must_reasons"])),
+    }
+    write_json_atomic(out_dir / "summary.json", summary)
+    stepcat.emit(log, "s3.write", n_sft + n_dpo, n_sft + n_dpo, f"SFT {n_sft} / DPO {n_dpo}")
+    log(f"[stage3] 完成：候选 SFT {n_sft} / DPO {n_dpo}，契约失败 {summary['counts']['contract_failed']}，"
+        f"会话门控 {dict(gate_states)}")
+    return {"stage": STAGE, "sft": n_sft, "dpo": n_dpo, "counts": summary["counts"],
+            "gate_states": dict(gate_states), "dpo_review": review_stats}
 
-    log(
-        f"[stage3] 完成：黄金轨迹 {counts.get('sft_gold_trajectories_sharegpt.jsonl', 0)}，"
-        f"单步窗口 {counts.get('sft_step_windows_sharegpt.jsonl', 0)}，"
-        f"DPO {counts.get('dpo_preference_pairs.jsonl', 0)}，诊断 {counts.get('negative_diagnostics.jsonl', 0)}"
-    )
-    return {"stage": STAGE, **counts, "split": split_map, "stats": stats}
+
+def _finish_tier_only(sample: Dict[str, Any]) -> None:
+    """跨样本检查追加问题后，只刷新 tier / must_reasons（内容不变，content_hash 不变）。"""
+    md = sample["metadata"]
+    reasons = [r for r in md.get("must_reasons", []) if r != "contract_warn"]
+    if contract.has_warn(md.get("contract") or []):
+        reasons.append("contract_warn")
+    md["must_reasons"] = reasons
+    md["tier"] = "must" if reasons else "sampled"

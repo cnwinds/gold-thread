@@ -116,7 +116,7 @@ turns:
   fold_await_user_messages: true
 
 # ---------------------------------------------------------------------------
-# 模型判断层（judge）：唯一有权做删除/折叠/改写/排除/评分/复核的部件
+# 模型判断层（judge）：只判断（删除/折叠/排除/接缝/评分/复核），不写任何训练目标
 # 程序只负责执行决定、留血缘、校验不变量、提取接缝。详见 DATASET_BEST_PRACTICES.md
 # ---------------------------------------------------------------------------
 judge:
@@ -149,15 +149,15 @@ judge:
   # （单次 payload 过大会让模型超时返回空，实测 glm 40 步一块会失败）
   max_steps_per_audit: 30
   quality_batch: 8
-  # 单步送判的 thinking 截断字符
+  # 质量审计总览里每步 thinking 的截断字符（步骤处置/接缝判定/DPO 复核按 max_target_thinking_chars 给全文）
   item_think_chars: 1100
   # 模型调用失败时是否回退到脚本规则（保守：失败就保持原样）
   fallback_to_rules: true
   # 允许模型使用的动作（关掉即该动作一律不执行）
+  # 改写已废弃：模型若仍返回 rewrite，该步只标记 target_blocked，不改写任何内容
   decisions:
     prune: true
     fold: true
-    rewrite: true
     clear_text: true
     exclude: true
 
@@ -171,39 +171,20 @@ gold:
   max_fold_edits: 8
   # 手滑/低级命令错误 -> 剪除并转 DPO
   detour_pruning: true
-  # 空 thinking 且调用工具的步骤：报错剪除，成功则用 SAY 文本补齐
-  fix_missing_thinking: true
+  # 空 thinking 的步骤不再补写（只标记 target_blocked: empty_thinking）
+  fix_missing_thinking: false
   # 中间工具步清空对外播报文本（静默执行）
   silent_intermediate_steps: true
-  # 超过该长度的 thinking 视为过度反刍
+  # 超过该长度的 thinking 视为过度反刍（脚本压缩只写 script_thinking，不进目标）
   max_thinking_chars: 2400
-  # 压缩目标上限（脚本启发式；开启模型重写后以此为目标）
   target_thinking_chars: 1600
   # 单会话至少保留多少步才算有效黄金轨迹
   min_gold_steps: 10
 
-# 模型参与的评审（stage2 --review）
-review:
-  enabled: false
-  # 只对这些标签做评审
-  labels: ["positive", "pending"]
-  # 1) thinking 压缩：只处理超过阈值的长 CoT
-  compress_thinking_over: 1200
-  # 送给裁决模型的步数上限（超出则均匀抽样）
-  max_steps_per_session: 40
-  judge_max_think_chars: 3000
-  # 评审温度：0 更稳定可复现
-  temperature: 0.0
-  # 重写分批：每批步数 / 最多批数（超出部分保留脚本压缩结果）
-  rewrite_batch_size: 4
-  max_rewrite_batches: 6
-  # 2) 黄金存废裁决
-  judge_gold: true
-  judge_min_score: 60
-  # 低于该置信度 -> needs_review（不直接淘汰）
-  judge_confidence_min: 0.7
-  # 待人工复核、结论过期的会话先扣住，不进 SFT，直到人工通过
-  hold_needs_review: true
+# 样本审核抽样：sampled 档每会话抽审 max(min_per_session, ceil(rate*n)) 条
+review_sampling:
+  rate: 0.15
+  min_per_session: 5
 
 # ---------------------------------------------------------------------------
 # 第 5 层：训练数据合成（stage3）
@@ -213,32 +194,37 @@ synth:
   window_turns: 8
   # 工具输出截断
   max_tool_output_chars: 12000
-  # 阶段过采样权重
-  weights:
-    opening: 3
-    key_decision: 2
-    closing: 3
-    routine: 1
   # 只从这些标签的黄金会话生成 SFT 正样本
   sft_labels: ["positive"]
-  # 允许「个别反例/混合会话内的高分成功子段」进入 SFT 单步窗口
+  # 允许「个别反例/混合会话内的高分成功子段」进入 SFT 单步窗口（仅 train 切分生效）
   sft_allow_subsegments:
   - session_id: "01a15c80"
     start_step: 50
     end_step: 106
-  # 跨项目全局打乱（防止优化器偏向单一游戏）
+  # 目标 thinking 超过该长度直接排除（不截断）
+  max_target_thinking_chars: 4500
+  # 长度估算：字符数 / chars_per_token；超过 cutoff_tokens 记 warn（发布时排除）
+  chars_per_token: 1.8
+  cutoff_tokens:
+    sft: 16384
+    dpo: 8192
+  # 发布时 DPO 窗口裁剪预算（token，按 chars_per_token 估算）
+  dpo_window_tokens: 8000
+  # 完整轨迹样本（mask_history 下无用，默认关闭）
+  trajectories: false
+  # 候选打乱种子
   shuffle: true
   seed: 42
-  # 按项目整包切分验证集，防止相邻步数据泄漏
-  eval_projects: []
-  eval_ratio: 0.25
-  # 输出格式
-  formats:
-    sharegpt: true
-    openai: true
-  # DPO 负例来源
+  # 按项目整包切分验证集（必须显式配置；为空时按 sha1(project)%4==0 稳定规则）
+  eval_projects:
+  - "game::meowdoku"
+  - "game::riddle"
+  # DPO 来源
   dpo:
-    from_pruned_steps: true      # 折叠/剪枝产生的天然对
-    from_negative_steps: true    # 反例会话病态步（chosen=压缩修正版）
-    from_review_rewrites: true   # 黄金复核改写对（chosen=模型/人工精修版，rejected=原始冗余/病态版）
+    from_pruned_steps: true      # 剪枝产生的天然对（chosen 用原始内容，全部必审）
+    from_negative_steps: false   # 反例会话病态步（chosen 只能来自人工手改，默认关闭）
+    # rejected 不含 <think>（多为空思考报错步）时默认不产对：否则偏好学到的是「有没有 think」的格式捷径
+    allow_rejected_without_think: false
     min_thinking_chars: 80
+  # DPO 偏好对模型复核（good 保留 / swap 互换 / drop 与 review_failed 删除）
+  dpo_review: true

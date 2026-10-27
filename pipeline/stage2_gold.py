@@ -1,9 +1,12 @@
-"""Stage 2：原始日志 -> 黄金会话（状态折叠 / 弯路剪枝 / CoT 去噪 / 静默执行）+ 天然 DPO 对。
+"""Stage 2：原始日志 -> 黄金会话（状态折叠 / 弯路剪枝 / 排除 / 静默执行）+ 天然 DPO 对。
 
 核心特性：
-1. 完整保留提纯前后血缘快照（`raw_thinking`, `raw_text`, `fold_details`, `pruned_details`），支持前端三态 Diff 审计；
-2. 双态质量评估：同时记录原始质量（`raw_quality`，用于诊断库）与提纯后质量（`quality`）；
-3. 增量指纹同时校验 `raw_file` 与 `meta_file`，保证 Stage 1 回合调整后 Stage 2 自动感知。
+1. 训练目标只删不写：gold 消息的 `thinking` 恒等于 `raw_thinking`（不变量，写盘前校验）；
+   模型只给 keep/prune/fold/exclude 判断，不能作目标的步打 `target_blocked`（judge_rewrite_needed /
+   empty_thinking / seam_unsmooth），脚本压缩只写 `script_thinking`，不进目标；
+2. 完整保留血缘快照（`raw_thinking`, `raw_text`, `fold_details`, `pruned_details`）；
+3. 双态质量评估：`raw_quality`（原始内容）与 `quality`；
+4. 增量指纹同时校验 `raw_file` 与 `meta_file`，保证 Stage 1 回合调整后 Stage 2 自动感知。
 """
 from __future__ import annotations
 
@@ -41,6 +44,27 @@ from .common.store import (
 )
 
 STAGE = "stage2"
+STAGE2_VERSION = "v3"
+PRUNED_RESULT_CHARS = 4000
+
+
+def _block(msg: Dict[str, Any], code: str) -> bool:
+    """标记该步不能作 SFT 目标 / DPO chosen（保留在上下文中）。已有标记时不覆盖。"""
+    if msg.get("target_blocked"):
+        return False
+    msg["target_blocked"] = code
+    return True
+
+
+def thinking_invariant_violations(messages: List[Dict[str, Any]]) -> List[str]:
+    """gold 消息里 thinking != raw_thinking 的助手步 id（应恒为空）。"""
+    bad = []
+    for m in messages:
+        if m.get("role") != "assistant":
+            continue
+        if (m.get("thinking") or "") != (m.get("raw_thinking") or ""):
+            bad.append(str(m.get("id")))
+    return bad
 
 _POLLING_RE = re.compile(
     r"(nohup\s+[^\n&]+>\s*(/tmp/[^\s;&]+)\s+2>&1\s*&)\s*\n?\s*echo\s+started;\s*sleep\s+(\d+);\s*tail\s+(-\d+)\s+\2"
@@ -85,9 +109,8 @@ def purify(
     kept: List[Dict[str, Any]] = []
     folded = 0
     dropped = 0
-    think_compressed = 0
-    think_backfilled = 0
-    think_synthesized = 0
+    script_compressed = 0
+    empty_blocked = 0
     silent_cleared = 0
     polling_normalized = 0
 
@@ -176,18 +199,9 @@ def purify(
                 next_admits = bool(NEXT_STEP_OOPS_REGEX.search((nxt_msg.get("thinking") or "").strip()))
                 if (has_error or next_admits) and nxt_tcs:
                     cleaned = copy.deepcopy(nxt)
-                    raw_nxt_think = (cleaned["msg"].get("thinking") or "").strip()
-                    cleaned_think = re.sub(
-                        r"^(Oops[^.!?\n]*[.!?\n]+|It didn't recognize because[^.!?\n]*[.!?\n]+|"
-                        r"`zip` not available[.!?\n]*)",
-                        "",
-                        raw_nxt_think,
-                        flags=re.IGNORECASE,
-                    ).strip()
-                    if not cleaned_think and msg.get("thinking"):
-                        cleaned_think = compact_thinking(msg["thinking"], 1200)
-                    cleaned["msg"]["raw_thinking"] = cleaned["msg"].get("raw_thinking") or raw_nxt_think or (msg.get("thinking") or "")
-                    cleaned["msg"]["thinking"] = cleaned_think
+                    # 不改写后继步 thinking；它若自认手滑（指代被删内容），只能留作上下文
+                    if next_admits:
+                        _block(cleaned["msg"], "seam_unsmooth")
                     cleaned["msg"]["pruned_detour"] = msg["id"]
                     cleaned["msg"]["pruned_details"] = {
                         "dropped_msg_id": msg["id"],
@@ -210,7 +224,7 @@ def purify(
                             "chosen_msg": copy.deepcopy(cleaned["msg"]),
                             "rejected_msg": copy.deepcopy(msg),
                             "dropped_msg_id": msg["id"],
-                            "error_output": out_text[:1000],
+                            "error_output": out_text[:PRUNED_RESULT_CHARS],
                         }
                     )
                     units[i + 1] = cleaned
@@ -218,7 +232,7 @@ def purify(
                     i += 1
                     continue
 
-        # C. 空 thinking：报错剪除并记录审计；成功则用对外播报文本内化为 thinking 或合成意图
+        # C. 空 thinking：报错剪除并记录审计；成功则保留但不作目标（不补写）
         if not msg.get("thinking") and tcs:
             if any(t.get("isError") for t in trs):
                 out_text = "\n".join(t.get("content", "") for t in trs)
@@ -236,12 +250,10 @@ def purify(
                 dropped += 1
                 i += 1
                 continue
-            if msg.get("text"):
-                msg["thinking"] = msg["text"].strip()
-                msg["text"] = ""
-                msg["flags"] = sorted(set(msg.get("flags", []) + ["thinking_backfilled"]))
-                think_backfilled += 1
-            elif gcfg.get("fix_missing_thinking", True):
+            _block(msg, "empty_thinking")
+            empty_blocked += 1
+            if gcfg.get("fix_missing_thinking", False):
+                # 只作参考写入 script_thinking，绝不进入训练目标
                 parts = []
                 for tc in tcs:
                     args = tc.get("arguments", {}) if isinstance(tc.get("arguments"), dict) else {}
@@ -254,19 +266,15 @@ def purify(
                         parts.append(f"读取文件 {args['path']}")
                     else:
                         parts.append(f"调用 {name}")
-                msg["thinking"] = "；".join(parts) + "。"
-                msg["flags"] = sorted(set(msg.get("flags", []) + ["thinking_synthesized"]))
-                think_synthesized += 1
+                msg["script_thinking"] = "；".join(parts) + "。"
 
-        # D. CoT 去噪（保留 raw_thinking 供模型重写与人工对照）
+        # D. 超长 CoT：脚本压缩只写 script_thinking 供人工对照，thinking 保持原文
         max_chars = int(gcfg.get("max_thinking_chars", 2400))
         target = int(gcfg.get("target_thinking_chars", 1600))
-        if len(msg.get("thinking", "")) > max_chars:
-            msg["raw_thinking"] = msg.get("raw_thinking") or msg["thinking"]
-            msg["thinking"] = compact_thinking(msg["thinking"], target)
-            msg["script_thinking"] = msg["thinking"]
-            msg["flags"] = sorted(set(msg.get("flags", []) + ["thinking_compressed"]))
-            think_compressed += 1
+        if len(msg.get("thinking") or "") > max_chars:
+            msg["script_thinking"] = compact_thinking(msg["thinking"], target)
+            msg["flags"] = sorted(set(msg.get("flags", []) + ["script_compressed"]))
+            script_compressed += 1
 
         # E. 静默执行：中间工具步清空对外文本
         if gcfg.get("silent_intermediate_steps", True) and tcs and msg.get("text"):
@@ -301,9 +309,11 @@ def purify(
         "units_out": len([u for u in gold_messages if u["role"] == "assistant"]),
         "folded": folded,
         "pruned_detours": dropped,
-        "thinking_compressed": think_compressed,
-        "thinking_backfilled": think_backfilled,
-        "thinking_synthesized": think_synthesized,
+        "thinking_compressed": 0,
+        "thinking_backfilled": 0,
+        "thinking_synthesized": 0,
+        "script_compressed": script_compressed,
+        "empty_thinking_blocked": empty_blocked,
         "silent_cleared": silent_cleared,
         "polling_normalized": polling_normalized,
     }
@@ -358,15 +368,6 @@ def _do_fold(prev_msg: Dict[str, Any], msg: Dict[str, Any], max_edits: int = 8) 
     return True
 
 
-def _rewrite_ok(new: str, msg: Dict[str, Any]) -> bool:
-    old = (msg.get("raw_thinking") or msg.get("thinking") or "").strip()
-    new = (new or "").strip()
-    if len(new) < 10:
-        return False
-    cap = max(int(len(old) * 1.2), 400)
-    return len(new) <= cap
-
-
 def purify_by_judge(
     flow: List[Dict[str, Any]],
     cfg: Dict[str, Any],
@@ -374,7 +375,7 @@ def purify_by_judge(
     turn_marks: Optional[List[Dict[str, Any]]] = None,
     log=print,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any], Dict[str, Any]]:
-    """按模型决定执行删/折/改/清/排；再接缝审核。返回 (gold, pruned, stats, audit)。"""
+    """按模型决定执行删/折/排（不写任何 thinking）；再接缝判定。返回 (gold, pruned, stats, audit)。"""
     gcfg = cfg.get("gold", {})
     units = _units(flow)
     for u in units:
@@ -419,7 +420,7 @@ def purify_by_judge(
     kept: List[Tuple[Dict[str, Any], int]] = []
     pruned: List[Dict[str, Any]] = []
     pruned_n = 0
-    folded = compressed = backfilled = excluded = 0
+    folded = rewrite_blocked = excluded = 0
     polling_norm = 0
 
     for idx, u in enumerate(units):
@@ -446,7 +447,8 @@ def purify_by_judge(
                 "context_units": copy.deepcopy([u for u, _ in kept]),
                 "rejected_msg": copy.deepcopy(msg),
                 "dropped_msg_id": mid,
-                "error_output": "\n".join(t.get("content", "") for t in (msg.get("tool_results") or []))[:800],
+                "error_output": "\n".join(str(t.get("content", "")) for t in (msg.get("tool_results") or []))[
+                    :PRUNED_RESULT_CHARS],
                 "by": "judge",
             })
             pruned_n += 1
@@ -471,19 +473,10 @@ def purify_by_judge(
             continue
 
         if act == "rewrite":
-            new = d.get("rewritten") or ""
-            if _rewrite_ok(new, msg):
-                old = (msg.get("raw_thinking") or msg.get("thinking") or "").strip()
-                msg["raw_thinking"] = msg.get("raw_thinking") or old
-                msg["thinking"] = new.strip()
-                msg["judge_reason"] = d.get("reason")
-                if len(new.strip()) < len(old) * 0.9:
-                    msg["flags"] = sorted(set(msg.get("flags", []) + ["thinking_compressed"]))
-                    compressed += 1
-                else:
-                    msg["flags"] = sorted(set(msg.get("flags", []) + ["thinking_backfilled"]))
-                    backfilled += 1
-
+            # 改写已废弃：保留在上下文中，但不能作 SFT 目标 / DPO chosen
+            msg["judge_reason"] = d.get("reason")
+            if _block(msg, "judge_rewrite_needed"):
+                rewrite_blocked += 1
 
         if act == "exclude":
             msg["excluded"] = True
@@ -492,7 +485,46 @@ def purify_by_judge(
 
         kept.append((u, idx))
 
-    # 剪枝记录补 chosen：被删步之后第一个保留的助手步（即"当时应该走的那一步"）
+    # 原始 thinking 为空的步：不补写，只标记不能作目标
+    empty_blocked = 0
+    for u, _ in kept:
+        if u["type"] == "assistant_turn" and not (u["msg"].get("raw_thinking") or "").strip():
+            if _block(u["msg"], "empty_thinking"):
+                empty_blocked += 1
+
+    stepcat.emit(log, "s2.apply", pruned_n + folded, asst_total,
+                 f"剪除 {pruned_n} / 折叠 {folded} / 排除 {excluded} / 改写请求→不作目标 {rewrite_blocked}")
+
+    gold_messages: List[Dict[str, Any]] = []
+    for u, _ in kept:
+        gold_messages.append(u["msg"])
+        gold_messages.extend(u["tools"])
+
+    # ---- 接缝审核（模型，只判断）：不平滑 -> 接缝后那步不作目标 ----
+    seams = judge.extract_seams(gold_messages, pruned, turn_marks, cfg=cfg)
+    stepcat.emit(log, "s2.seams_extract", len(seams), None, f"{len(seams)} 处接缝")
+    audit: Dict[str, Any] = {"seams_total": len(seams), "seams_blocked": 0, "seam_issues": []}
+    if seams:
+        verdicts = judge.audit_seams(seams, cfg=cfg, log=log, out_meta=audit)
+        by_id = {m.get("id"): m for m in gold_messages if m.get("role") == "assistant"}
+        after_of = {str(s.get("seam_id")): (s.get("after") or {}).get("msg_id") for s in seams}
+        unsmooth = 0
+        for sid, v in verdicts.items():
+            if v.get("smooth", True):
+                continue
+            unsmooth += 1
+            tgt = by_id.get(after_of.get(sid) or "")
+            blocked = tgt is not None and _block(tgt, "seam_unsmooth")
+            if blocked:
+                audit["seams_blocked"] += 1
+            audit["seam_issues"].append({"seam_id": sid, "issue": v.get("issue") or "",
+                                         "blocked_msg_id": tgt.get("id") if tgt is not None else None})
+        stepcat.emit(log, "s2.judge_seams", audit["seams_blocked"], len(seams),
+                     f"不平滑 {unsmooth} 处，{audit['seams_blocked']} 步不作目标")
+        log(f"[judge] 接缝 {len(seams)} 处，模型判定不平滑 {unsmooth} 处，"
+            f"{audit['seams_blocked']} 步标记 seam_unsmooth")
+
+    # 剪枝记录补 chosen：所有处理（含接缝判定）之后，取被删步之后第一个保留的助手步
     kept_asst_idx = [i for (u, i) in kept if u["type"] == "assistant_turn"]
     for pd in pruned:
         if not pd.get("has_dpo"):
@@ -504,45 +536,17 @@ def purify_by_judge(
         chosen = next(u["msg"] for (u, i) in kept if i == nxt)
         pd["chosen_msg"] = copy.deepcopy(chosen)
 
-    stepcat.emit(log, "s2.apply", pruned_n + folded, asst_total,
-                 f"剪除 {pruned_n} / 折叠 {folded} / 改写 {compressed + backfilled}")
-
-    gold_messages: List[Dict[str, Any]] = []
-    for u, _ in kept:
-        gold_messages.append(u["msg"])
-        gold_messages.extend(u["tools"])
-
-    # ---- 接缝审核（模型）----
-    seams = judge.extract_seams(gold_messages, pruned, turn_marks, cfg=cfg)
-    stepcat.emit(log, "s2.seams_extract", len(seams), None, f"{len(seams)} 处接缝")
-    audit = {"seams_total": len(seams), "seams_fixed": 0, "seam_issues": []}
-    if seams:
-        verdicts = judge.audit_seams(seams, cfg=cfg, log=log, out_meta=audit)
-        by_id = {m.get("id"): m for m in gold_messages if m.get("role") == "assistant"}
-        for sid, v in verdicts.items():
-            if v.get("smooth", True):
-                continue
-            tgt = by_id.get(v.get("patch_msg_id") or "")
-            patch = v.get("patched_thinking") or ""
-            if tgt is not None and patch and _rewrite_ok(patch, tgt):
-                tgt["raw_thinking"] = tgt.get("raw_thinking") or tgt.get("thinking")
-                tgt["thinking"] = patch
-                tgt["flags"] = sorted(set(tgt.get("flags", []) + ["seam_repaired"]))
-                audit["seams_fixed"] += 1
-            audit["seam_issues"].append({"seam_id": sid, "issue": v.get("issue") or "",
-                                         "applied": bool(tgt is not None and patch)})
-        stepcat.emit(log, "s2.judge_seams", audit["seams_fixed"], len(seams),
-                     f"不平滑 {len(verdicts) - sum(1 for v in verdicts.values() if v.get('smooth', True))} 处，修 {audit['seams_fixed']}")
-        log(f"[judge] 接缝 {len(seams)} 处，模型判定不平滑 {sum(1 for v in verdicts.values() if not v.get('smooth', True))} 处，已修 {audit['seams_fixed']} 处")
-
     stats = {
         "units_in": asst_total,
         "units_out": sum(1 for m in gold_messages if m.get("role") == "assistant"),
         "folded": folded,
         "pruned_detours": pruned_n,
-        "thinking_compressed": compressed,
-        "thinking_backfilled": backfilled,
+        "thinking_compressed": 0,
+        "thinking_backfilled": 0,
         "thinking_synthesized": 0,
+        "rewrite_blocked": rewrite_blocked,
+        "empty_thinking_blocked": empty_blocked,
+        "seam_blocked": audit.get("seams_blocked", 0),
         "silent_cleared": sum(1 for m in gold_messages
                               if m.get("role") == "assistant" and "silent_executed" in (m.get("flags") or [])),
         "polling_normalized": polling_norm,
@@ -584,20 +588,23 @@ def _dpo_from_pruned(
     for i, pd in enumerate(pruned):
         if not pd.get("has_dpo", True) or not pd.get("chosen_msg") or not pd.get("rejected_msg"):
             continue
+        cm, rm = pd["chosen_msg"], pd["rejected_msg"]
+        chosen_raw = cm.get("raw_thinking") if cm.get("raw_thinking") is not None else cm.get("thinking")
+        rejected_raw = rm.get("raw_thinking") if rm.get("raw_thinking") is not None else rm.get("thinking")
+        if not (chosen_raw or "").strip():
+            continue
         convs = conv(pd.get("context_units") or [])
         if not convs:
             continue
-        if not convs:
-            continue
-        chosen = to_sharegpt(pd["chosen_msg"])
-        rejected = to_sharegpt(pd["rejected_msg"])
+        chosen = to_sharegpt(cm, override_thinking=chosen_raw)
+        rejected = to_sharegpt(rm, override_thinking=rejected_raw or "")
         if not chosen or not rejected:
             continue
         if chosen[0].get("value") == rejected[0].get("value"):
             continue
         pairs.append(
             {
-                "sample_id": f"dpo::{session_id}::pruned{i}::{pd['rejected_msg']['id']}",
+                "sample_id": f"dpo::{session_id}::pruned{i}::{rm['id']}",
                 "conversations": convs,
                 "chosen": chosen[0],
                 "rejected": rejected[0],
@@ -607,8 +614,16 @@ def _dpo_from_pruned(
                     "session_id": session_id,
                     "project_group": project,
                     "model": model,
-                    "chosen_msg_id": pd["chosen_msg"]["id"],
-                    "rejected_msg_id": pd["rejected_msg"]["id"],
+                    "chosen_msg_id": cm["id"],
+                    "rejected_msg_id": rm["id"],
+                    "chosen_target_blocked": cm.get("target_blocked"),
+                    "pruned_step": {
+                        "msg_id": rm["id"],
+                        "reason": pd["reason"],
+                        "tool_calls": [{"name": tc.get("name"), "arguments": tc.get("arguments", {})}
+                                       for tc in (rm.get("tool_calls") or [])],
+                        "results": (pd.get("error_output") or "")[:PRUNED_RESULT_CHARS],
+                    },
                 },
             }
         )
@@ -629,8 +644,9 @@ def run(force: bool = False, log=print, cfg: Optional[Dict[str, Any]] = None) ->
     for d in (sessions_out, rejects_out, annotations_out):
         d.mkdir(parents=True, exist_ok=True)
 
-    cfgh = section_hash(
-        cfg, ["gold", "review", "judge", "synth.window_turns", "synth.max_tool_output_chars", "labeling", "turns"]
+    cfgh = STAGE2_VERSION + ":" + section_hash(
+        cfg, ["gold", "judge", "synth.window_turns", "synth.max_tool_output_chars",
+              "synth.max_target_thinking_chars", "labeling", "turns"]
     )
     state_path = dirs["state"] / "stage2.json"
     state = read_json(state_path, default={}) or {}
@@ -747,7 +763,8 @@ def run(force: bool = False, log=print, cfg: Optional[Dict[str, Any]] = None) ->
         _judge_failed = int(purify_stats.get("judge_failed_batches", 0))
         if judge.enabled(cfg):
             quality_report = judge.audit_quality(gold_msgs, purify_stats, cfg=cfg, log=log)
-            if quality_report and _judge_failed:
+            # 审计全部失败时 quality_report.failed=True，admission 判 blocked_audit_missing，这里不再降级
+            if quality_report and _judge_failed and not quality_report.get("failed"):
                 # 判断有失败批次 -> 结论不完整，保守降级，避免漏审放行
                 if quality_report.get("verdict") == "trainable":
                     quality_report["verdict"] = "needs_human"
@@ -755,9 +772,9 @@ def run(force: bool = False, log=print, cfg: Optional[Dict[str, Any]] = None) ->
                     f"judge 有 {_judge_failed} 个批次失败，判断不完整，需人工复核")
             if quality_report:
                 stepcat.emit(log, "s2.judge_quality", None, None,
-                             f"{sid[:8]} {quality_report['verdict']}")
+                             f"{sid[:8]} {quality_report.get('verdict') or 'audit_failed'}")
                 log(
-                    f"[judge] 质量报告 {sid[:8]}: {quality_report['verdict']}"
+                    f"[judge] 质量报告 {sid[:8]}: {quality_report.get('verdict') or '审计失败'}"
                     f"（高光 {len(quality_report.get('highlights') or [])} 步"
                     f"{'，建议整条重写→按不建议训练处理' if quality_report.get('needs_wholesale_rewrite') else ''}）"
                 )
@@ -811,6 +828,10 @@ def run(force: bool = False, log=print, cfg: Optional[Dict[str, Any]] = None) ->
                     clean_after_purify += 1
 
         gold_asst = [m for m in gold_msgs if m["role"] == "assistant"]
+        bad_ids = thinking_invariant_violations(gold_msgs)
+        if bad_ids:
+            raise RuntimeError(f"[stage2] 不变量被破坏：{sid} 有 {len(bad_ids)} 步 thinking != raw_thinking "
+                               f"（{', '.join(bad_ids[:5])}）")
         sys_msg = next((m for m in flow if m["role"] == "system"), None)
         root_msg = next((m for m in flow if m["role"] == "user"), None)
 
@@ -978,7 +999,8 @@ def run(force: bool = False, log=print, cfg: Optional[Dict[str, Any]] = None) ->
             f"[stage2] {label:<8} {project:<22} {sid[:8]}  "
             f"steps {len(asst_all)}->{len(gold_asst)} (干净 {clean_after_purify})  "
             f"折叠 {purify_stats['folded']}  剪枝 {purify_stats['pruned_detours']}  "
-            f"压缩 {purify_stats['thinking_compressed']}  DPO {len(dpo_pairs)}"
+            f"排除 {purify_stats.get('excluded', 0)}  不作目标 "
+            f"{sum(1 for m in gold_asst if m.get('target_blocked'))}  DPO {len(dpo_pairs)}"
         )
 
     for sid in list((prev_index.get("sessions") or {}).keys()):
