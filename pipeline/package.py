@@ -1,57 +1,36 @@
-"""训练交付包：把 handoff + 数据集打成 zip，交给下游 AI 直接训练。
+"""训练交付包：把一个 release 目录 + 训练配置/脚本打成 zip，交给下游 AI 直接训练。
 
-产出（默认在 data/03_train/delivery/）：
-    goldthread-delivery-<config_hash>.zip
-        README.txt          30 秒速览
-        START_HERE.md / handoff.md   训练交接文档
-        train_*.yaml / eval_sft.yaml / train_lowmem.py / lowmem_dpo.py 等脚本
-        stats.json / MANIFEST.json
-        data/*.jsonl + data/dataset_info.json
+产出 data/03_train/delivery/goldthread-<version>.zip，zip 内是一个平铺的 03_train/ 目录
+（与 START_HERE.md 约定一致：解压到 /data/goldthread，yaml 的 dataset_dir 指向 /data/goldthread/03_train）：
+    03_train/README.txt / MANIFEST.json
+    03_train/START_HERE.md / handoff.md       训练交接文档（data/03_train 下的受控版本）
+    03_train/train_*.yaml / eval_sft.yaml      数据集名为 gt_* 键（旧名打包时自动映射）
+    03_train/train_lowmem.py / lowmem_dpo.py / train_monitor.py / check_env.py / check_data.py
+    03_train/ds_z*_config.json                 DeepSpeed 配置（存在才打包）
+    03_train/*.jsonl + dataset_info.json + manifest.json   release 的全部文件
+
+数据只来自 release（已审核批准、契约通过、冻结版本）；stage3 不再打包。
 """
 from __future__ import annotations
 
 import json
+import re
 import zipfile
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from pipeline.common.config import config_hash, load_config, stage_dirs
+from pipeline.common.config import load_config, stage_dirs
 from pipeline.common.store import now_iso, read_json
 
-# 打进 zip 的数据文件（不含 diagnostics 全量，避免包过大且明确标注不进训练）
-TRAIN_FILES = [
-    "sft_step_windows_sharegpt.train.jsonl",
-    "sft_step_windows_sharegpt.eval.jsonl",
-    "sft_gold_trajectories_sharegpt.train.jsonl",
-    "sft_gold_trajectories_sharegpt.eval.jsonl",
-    "dpo_preference_pairs.train.jsonl",
-    "dpo_preference_pairs.eval.jsonl",
-    "sft_step_windows_openai.train.jsonl",
-    "sft_step_windows_openai.eval.jsonl",
-    # 27B YAML 实际引用的 v2 / v2w 版本
-    "sft_step_windows_sharegpt.train.v2.jsonl",
-    "sft_step_windows_sharegpt.eval.v2.jsonl",
-    "sft_gold_trajectories_sharegpt.train.v2.jsonl",
-    "sft_gold_trajectories_sharegpt.eval.v2.jsonl",
-    "dpo_preference_pairs.train.v2.jsonl",
-    "dpo_preference_pairs.eval.v2.jsonl",
-    "dpo_preference_pairs.train.v2w.jsonl",
-    "dpo_preference_pairs.eval.v2w.jsonl",
-]
+ROOT_DIR = "03_train"
 
-META_FILES = [
+# data/03_train 下随包分发的训练配置与脚本（glob 模式；不存在的跳过）
+META_PATTERNS = [
     "START_HERE.md",
     "handoff.md",
     "RESULT.md",
-    "train_sft.yaml",
-    "train_sft_qlora.yaml",
-    "train_dpo.yaml",
-    "eval_sft.yaml",
-    "ds_z2_config.json",
-    "ds_z3_config.json",
-    "stats.json",
-    # 27B 单卡 80G 必须用 train_lowmem.py 启动（只算监督位置 logits），缺了会 OOM
+    "train_*.yaml",
+    "eval_sft*.yaml",
     "train_lowmem.py",
     "lowmem_dpo.py",
     "train_monitor.py",
@@ -59,147 +38,122 @@ META_FILES = [
     "check_data.py",
     "smoke_infer_merged.py",
     "verify_longctx.py",
+    "reasoning_proxy.py",
+    "serve_*.sh",
+    "ds_z*_config.json",
+]
+
+# 受控 yaml 仍使用 v2 时代的数据集名；打包时映射到 release 的 dataset_info 键
+_DATASET_RENAMES = [
+    (re.compile(r"\bpi_dpo_preference_pairs_(train|eval)_v2w\b"), r"gt_dpo_w_\1"),
+    (re.compile(r"\bpi_dpo_preference_pairs_(train|eval)(?:_v2)?\b"), r"gt_dpo_\1"),
+    (re.compile(r"\bpi_sft_step_windows_(train|eval)(?:_v2)?\b"), r"gt_sft_\1"),
 ]
 
 
-def _readme(cfg_hash: str, stats: Dict[str, Any]) -> str:
-    counts = stats.get("counts") or {}
-    win = counts.get("sft_step_windows_sharegpt.train.jsonl", 0)
-    dpo = counts.get("dpo_preference_pairs.train.jsonl", 0)
-    return f"""GoldThread 训练交付包（目标模型：Qwen/Qwen3.8-27B Dense）
-=========================================================
-
-这是从 pi Agent 会话提纯出的 SFT/DPO 训练数据集，专为微调 Qwen3.8-27B 稠密模型准备。
-
-快速开始（给接手 AI）：
-1. 解压本 zip 到任意目录，例如 ./goldthread-delivery/
-2. 先读 START_HERE.md（最短可执行路径），细节见 handoff.md
-3. 27B 一律用 train_lowmem.py 启动（参数与 llamafactory-cli train 相同）：
-   - 80GB 单卡 SFT：CUDA_VISIBLE_DEVICES=0 python train_lowmem.py ./train_sft.yaml
-   - 两卡：torchrun --nproc_per_node 2 train_lowmem.py ./train_sft.yaml
-   - 48GB 单卡：python train_lowmem.py ./train_sft_qlora.yaml
-   直接 llamafactory-cli train 会对全部 token 算 248K 词表 logits，16K 样本单卡 80G 必 OOM
-4. 合并 SFT 适配器得到 Qwen3.8-27B-merged（见 START_HERE §6.2）
-5. 可选 DPO（以 merged 为底座、无独立 ref）：python train_lowmem.py ./train_dpo.yaml
-6. 合并 DPO 适配器时 model_name_or_path 填 merged 目录（见 START_HERE §6.6）
-
-包内结构：
-  START_HERE.md         最短可执行路径
-  handoff.md            完整交接文档（27B 硬件/环境/训练/验收清单）
-  train_lowmem.py       低显存启动器（SFT/DPO 只算监督位置 logits）
-  lowmem_dpo.py         DPO 低显存补丁（由 train_lowmem.py 自动加载）
-  train_sft.yaml        27B BF16 LoRA 主配置（dataset_dir 已指向 ./data）
-  train_sft_qlora.yaml  27B 4-bit QLoRA 配置（显存受限时使用）
-  train_dpo.yaml        27B DPO 训练配置（SFT 合并后使用）
-  eval_sft.yaml         SFT 训后单独评测
-  ds_z2_config.json     DeepSpeed ZeRO-2 配置
-  ds_z3_config.json     DeepSpeed ZeRO-3 配置
-  *.py                  环境/数据自检、训练监控、推理冒烟、长上下文验收
-  stats.json            统计与切分信息
-  MANIFEST.json         文件清单与校验
-  data/                 全部 *.jsonl 训练与验证文件 + dataset_info.json（LLaMA-Factory 数据集注册表）
-
-数据规模：SFT 训练 {win} 条，DPO 训练 {dpo} 条
-配置版本：{cfg_hash}
-生成时间：{stats.get('generated_at', '—')}
-
-注意：negative_diagnostics.jsonl 不含在本包内（仅用于分析，不进训练）。
-"""
-
-
-def _patch_yaml_paths(yaml_text: str, data_rel: str) -> str:
-    """把 yaml 里的 dataset_dir 改成 zip 内相对路径。"""
+def patch_yaml(yaml_text: str) -> str:
+    """dataset / eval_dataset 的旧数据集名映射到 gt_* 键；dataset_dir 不动。"""
     lines = []
     for line in yaml_text.splitlines():
-        if line.strip().startswith("dataset_dir:"):
-            lines.append(f"dataset_dir: {data_rel}")
-        else:
-            lines.append(line)
+        s = line.strip()
+        if s.startswith(("dataset:", "eval_dataset:")):
+            for pat, rep in _DATASET_RENAMES:
+                line = pat.sub(rep, line)
+        lines.append(line)
     return "\n".join(lines) + "\n"
 
 
-def build_delivery_zip(
-    train_root: Optional[Path] = None,
-    cfg: Optional[Dict[str, Any]] = None,
-    log=None,
-) -> Dict[str, Any]:
-    """打包 handoff + 数据集为 zip，返回路径与元信息。"""
+def _meta_files(train_root: Path) -> List[Path]:
+    seen: Dict[str, Path] = {}
+    for pat in META_PATTERNS:
+        for p in sorted(train_root.glob(pat)):
+            if p.is_file():
+                seen.setdefault(p.name, p)
+    return list(seen.values())
+
+
+def _readme(version: str, manifest: Dict[str, Any]) -> str:
+    c = manifest.get("counts") or {}
+    return f"""GoldThread 训练交付包 · 发布 {version}
+=========================================================
+
+数据来自已审核批准、契约校验通过的冻结发布（data/manifest.json 有逐文件 sha256 与排除明细）。
+
+快速开始：
+1. unzip goldthread-{version}.zip -d /data/goldthread && cd /data/goldthread/03_train
+   （yaml 的 dataset_dir 是 /data/goldthread/03_train；放到别处就改 dataset_dir）
+2. 先读 START_HERE.md，细节见 handoff.md
+3. 27B 一律用 train_lowmem.py 启动（参数与 llamafactory-cli train 相同）
+
+数据集（dataset_info.json，manifest.json 有逐文件 sha256 与排除明细）：
+  gt_sft_train / gt_sft_eval       SFT 单步窗口
+  gt_dpo_train / gt_dpo_eval       DPO 偏好对
+  gt_dpo_w_train / gt_dpo_w_eval   DPO 窗口裁剪版（显存友好）
+
+数据规模：SFT train {c.get('sft_train', 0)} / eval {c.get('sft_eval', 0)}，DPO train {c.get('dpo_train', 0)} / eval {c.get('dpo_eval', 0)}
+发布时间：{manifest.get('created_at', '—')}
+"""
+
+
+def build_release_zip(release_dir: Path | str, cfg: Optional[Dict[str, Any]] = None, log=None) -> Dict[str, Any]:
+    """基于 release 目录打包；同一发布已打过且比 manifest 新则直接复用。"""
     cfg = cfg or load_config()
-    dirs = stage_dirs(cfg)
-    root = Path(train_root or dirs["train"])
-    delivery_dir = root / "delivery"
-    delivery_dir.mkdir(parents=True, exist_ok=True)
+    release_dir = Path(release_dir)
+    manifest = read_json(release_dir / "manifest.json", default=None)
+    if not isinstance(manifest, dict):
+        raise FileNotFoundError(f"不是有效的发布目录（缺 manifest.json）: {release_dir}")
+    version = str(manifest.get("version") or release_dir.name)
+    train_root = stage_dirs(cfg)["train"]
+    out_dir = train_root / "delivery"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = out_dir / f"goldthread-{version}.zip"
+    metas = _meta_files(train_root)
+    newest_src = max([(release_dir / "manifest.json").stat().st_mtime] + [p.stat().st_mtime for p in metas])
+    if zip_path.exists() and zip_path.stat().st_mtime >= newest_src:
+        return {"zip_path": str(zip_path), "zip_name": zip_path.name, "version": version, "reused": True,
+                "size_bytes": zip_path.stat().st_size}
 
-    cfg_h = config_hash(cfg)
-    zip_name = f"goldthread-delivery-{cfg_h[:8]}.zip"
-    zip_path = delivery_dir / zip_name
-
-    stats = read_json(root / "stats.json", default={}) or {}
-    handoff_path = root / "handoff.md"
-    if not handoff_path.exists():
-        raise FileNotFoundError("handoff.md 尚未生成，请先运行 stage3")
-
-    manifest_files: List[Dict[str, Any]] = []
-    data_rel = "./data"
-
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        # README
-        readme = _readme(cfg_h, stats)
-        zf.writestr("README.txt", readme)
-        manifest_files.append({"path": "README.txt", "size": len(readme.encode("utf-8"))})
-
-        # 元数据文件（根目录）
-        for name in META_FILES:
-            src = root / name
-            if not src.exists():
-                continue
-            content = src.read_text(encoding="utf-8")
-            if name.endswith(".yaml"):
-                content = _patch_yaml_paths(content, data_rel)
-            zf.writestr(name, content)
-            manifest_files.append({"path": name, "size": len(content.encode("utf-8"))})
-
-        # 数据文件（data/ 子目录）
-        for name in TRAIN_FILES:
-            src = root / name
-            if not src.exists():
-                continue
-            arc = f"data/{name}"
-            zf.write(src, arcname=arc)
-            manifest_files.append({"path": arc, "size": src.stat().st_size})
-
-        # LLaMA-Factory 从 dataset_dir（YAML 已改为 ./data）读 dataset_info.json，
-        # file_name 相对 dataset_dir 解析，所以登记表放进 data/ 且不加前缀；只登记包内实际存在的文件
-        info_path = root / "dataset_info.json"
-        if info_path.exists():
-            info = json.loads(info_path.read_text(encoding="utf-8"))
-            packed = {k: v for k, v in info.items() if v.get("file_name") in TRAIN_FILES and (root / v["file_name"]).exists()}
-            info_json = json.dumps(packed, ensure_ascii=False, indent=2)
-            zf.writestr("data/dataset_info.json", info_json)
-            manifest_files.append({"path": "data/dataset_info.json", "size": len(info_json.encode("utf-8"))})
-
-        manifest = {
-            "package": zip_name,
-            "generated_at": now_iso(),
-            "config_hash": cfg_h,
-            "stats_generated_at": stats.get("generated_at"),
-            "files": manifest_files,
-            "train_files": TRAIN_FILES,
-            "counts": stats.get("counts") or {},
-            "split": stats.get("split") or {},
-        }
-        manifest_json = json.dumps(manifest, ensure_ascii=False, indent=2)
-        zf.writestr("MANIFEST.json", manifest_json)
-
-    result = {
-        "zip_path": str(zip_path),
-        "zip_name": zip_name,
-        "size_bytes": zip_path.stat().st_size,
-        "file_count": len(manifest_files) + 1,
-        "generated_at": manifest["generated_at"],
-        "config_hash": cfg_h,
-    }
+    files: List[Dict[str, Any]] = []
+    tmp = zip_path.with_suffix(".zip.tmp")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        readme = _readme(version, manifest)
+        zf.writestr(f"{ROOT_DIR}/README.txt", readme)
+        files.append({"path": "README.txt", "size": len(readme.encode("utf-8"))})
+        for src in metas:
+            if src.suffix == ".yaml":
+                content = patch_yaml(src.read_text(encoding="utf-8"))
+                zf.writestr(f"{ROOT_DIR}/{src.name}", content)
+                files.append({"path": src.name, "size": len(content.encode("utf-8"))})
+            else:
+                zf.write(src, arcname=f"{ROOT_DIR}/{src.name}")
+                files.append({"path": src.name, "size": src.stat().st_size})
+        for src in sorted(release_dir.iterdir()):
+            if src.is_file():
+                zf.write(src, arcname=f"{ROOT_DIR}/{src.name}")
+                files.append({"path": src.name, "size": src.stat().st_size})
+        pkg_manifest = {"package": zip_path.name, "version": version, "generated_at": now_iso(),
+                        "counts": manifest.get("counts") or {}, "files": files}
+        zf.writestr(f"{ROOT_DIR}/MANIFEST.json", json.dumps(pkg_manifest, ensure_ascii=False, indent=2))
+    tmp.replace(zip_path)
+    res = {"zip_path": str(zip_path), "zip_name": zip_path.name, "version": version, "reused": False,
+           "size_bytes": zip_path.stat().st_size, "file_count": len(files) + 1}
     if log:
-        size_mb = result["size_bytes"] / (1024 * 1024)
-        log(f"[package] 交付包已生成: {zip_path.name} ({size_mb:.1f} MB, {result['file_count']} 个文件)")
-    return result
+        log(f"[package] 交付包已生成: {zip_path.name} ({res['size_bytes'] / 1048576:.1f} MB, {res['file_count']} 个文件)")
+    return res
+
+
+def build_package_from_release(cfg: Optional[Dict[str, Any]] = None, version: Optional[str] = None,
+                               log=None) -> Path:
+    """按版本号（默认 LATEST）打包，返回 zip 路径。"""
+    from pipeline import release  # noqa: PLC0415
+
+    cfg = cfg or load_config()
+    if not version:
+        latest = release.latest_release(cfg)
+        if not latest:
+            raise FileNotFoundError("还没有发布，请先运行 release")
+        version = latest["version"]
+    rel_dir = release.releases_dir(cfg) / version
+    if not rel_dir.is_dir():
+        raise FileNotFoundError(f"发布版本不存在: {version}")
+    return Path(build_release_zip(rel_dir, cfg, log=log)["zip_path"])
