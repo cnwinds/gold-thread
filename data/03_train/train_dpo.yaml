@@ -23,8 +23,8 @@ pref_loss: sigmoid                                    # sigmoid 需要 ref（use
 
 ### dataset
 dataset_dir: /data/goldthread/03_train
-dataset: pi_dpo_preference_pairs_train_v2w       # 窗口裁剪版（保住最近上下文，显存友好）
-eval_dataset: pi_dpo_preference_pairs_eval_v2w
+dataset: gt_dpo_w_train       # 窗口裁剪版（保住最近上下文，显存友好）
+eval_dataset: gt_dpo_w_eval
 template: qwen3_8
 cutoff_len: 8192                                       # DPO 双前向，激活翻倍
 packing: false

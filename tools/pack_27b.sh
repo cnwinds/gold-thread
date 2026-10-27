@@ -1,34 +1,27 @@
 #!/usr/bin/env bash
-# 打 27B 训练包：只含 v2/v2w 数据 + 27B 配置 + 全部脚本/文档
-# 用法：bash tools/pack_27b.sh [输出路径]
-# 说明：包内 dataset_info.json 会被裁剪为「只登记本包实际存在的文件」，
-#       避免使用者看到 v1 条目缺失而误判。
+# 打 27B 训练包：发布版数据（data/03_train/releases/<版本>）+ 27B 配置 + 全部脚本/文档
+# 用法：bash tools/pack_27b.sh [输出路径] [发布版本，默认 LATEST]
+# 说明：数据只来自已审核批准的冻结发布；dataset_info.json / manifest.json 随发布一起拷入。
 set -euo pipefail
 
 OUT="${1:-03_train_qwen38_27b.tar.gz}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/data/03_train"
+REL_ROOT="$SRC/releases"
+VER="${2:-$(cat "$REL_ROOT/LATEST" 2>/dev/null | tr -d '[:space:]' || true)}"
+[ -n "$VER" ] || { echo "[err] 还没有发布：先在界面「发布」页或 python -m pipeline.run release 生成" >&2; exit 1; }
+REL="$REL_ROOT/$VER"
+[ -f "$REL/manifest.json" ] || { echo "[err] 发布不存在或不完整: $REL" >&2; exit 1; }
+echo "[release] $VER"
+
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
 DEST="$STAGE/03_train"
 mkdir -p "$DEST"
 
-# ── 数据（只放实际训练用的）────────────────────────────────────
-DATA=(
-  sft_step_windows_sharegpt.train.v2.jsonl
-  sft_step_windows_sharegpt.eval.v2.jsonl
-  sft_gold_trajectories_sharegpt.train.v2.jsonl
-  sft_gold_trajectories_sharegpt.eval.v2.jsonl
-  dpo_preference_pairs.train.v2.jsonl
-  dpo_preference_pairs.eval.v2.jsonl
-  dpo_preference_pairs.train.v2w.jsonl
-  dpo_preference_pairs.eval.v2w.jsonl
-)
-for f in "${DATA[@]}"; do
-  [ -f "$SRC/$f" ] || { echo "[err] 缺少数据文件: $f" >&2; exit 1; }
-  cp "$SRC/$f" "$DEST/"
-done
+# ── 数据（发布目录全部文件：*.jsonl + dataset_info.json + manifest.json）──
+cp "$REL"/* "$DEST/"
 
 # ── 配置 ──────────────────────────────────────────────────────
 CONFIGS=(
@@ -63,7 +56,6 @@ SCRIPTS=(
   verify_longctx.py
   verify_longctx_api.py
   probe_24g.py
-  prep_dpo_window.py
   serve_api.sh
   serve_vllm.sh
   reasoning_proxy.py
@@ -75,27 +67,10 @@ for f in "${SCRIPTS[@]}"; do
 done
 
 # ── 文档 ──────────────────────────────────────────────────────
-DOCS=(README.md START_HERE.md handoff.md RESULT.md stats.json index.json)
+DOCS=(README.md START_HERE.md handoff.md RESULT.md)
 for f in "${DOCS[@]}"; do
   [ -f "$SRC/$f" ] && cp "$SRC/$f" "$DEST/" || echo "[warn] 可选文档缺失: $f"
 done
-
-# ── dataset_info：裁剪为只含本包存在的文件 ────────────────────
-python - "$SRC/dataset_info.json" "$DEST" <<'PY'
-import io, json, os, sys
-src, dest = sys.argv[1], sys.argv[2]
-info = json.load(io.open(src, encoding="utf-8"))
-kept, dropped = {}, []
-for name, meta in info.items():
-    fn = meta.get("file_name", "")
-    if fn and os.path.exists(os.path.join(dest, fn)):
-        kept[name] = meta
-    else:
-        dropped.append(name)
-io.open(os.path.join(dest, "dataset_info.json"), "w", encoding="utf-8").write(
-    json.dumps(kept, ensure_ascii=False, indent=4) + "\n")
-print(f"[dataset_info] 保留 {len(kept)} 项，剔除 {len(dropped)} 项（v1 旧版）: {dropped}")
-PY
 
 # ── 自检：所有 YAML 引用的 dataset 必须在本包 dataset_info 内 ──
 python - "$DEST" <<'PY'

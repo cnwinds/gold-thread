@@ -20,7 +20,7 @@ lora_target: mlp
 
 ### dataset
 dataset_dir: /data/goldthread/03_train
-eval_dataset: pi_sft_step_windows_eval_v2
+eval_dataset: gt_sft_eval
 template: qwen3_8                                # 专用模板，勿用 qwen3
 cutoff_len: 16384
 packing: false
