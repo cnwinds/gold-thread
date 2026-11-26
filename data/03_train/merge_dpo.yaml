@@ -1,0 +1,10 @@
+### DPO adapter 合并：base = SFT 合并模型（ref 基线），adapter = DPO 产物
+### 启动：llamafactory-cli export merge_dpo.yaml
+model_name_or_path: /data/models/Qwen3.8-27B-merged
+adapter_name_or_path: /data/saves/qwen38-27b-goldthread-dpo-lf
+template: qwen3_8
+finetuning_type: lora
+export_dir: /data/models/Qwen3.8-27B-dpo-merged
+export_size: 5
+export_device: cpu
+export_legacy_format: false

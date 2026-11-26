@@ -1,0 +1,45 @@
+### 27B SFT 冒烟：只跑 10 步，验证架构 / 模板 / 显存，其余与 train_sft.yaml 完全一致
+model_name_or_path: /data/models/Qwen3.8-27B
+trust_remote_code: true
+flash_attn: fa2
+enable_liger_kernel: false
+
+### method
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_rank: 32
+lora_target: gate_proj,up_proj,down_proj   # "mlp" 在 qwen3_5 下会匹配到复合 Qwen3_5MLP 模块，peft 不支持；显式给 MLP 投影层
+
+### dataset
+dataset_dir: /data/goldthread/03_train
+dataset: gt_sft_train_lf
+eval_dataset: gt_sft_eval_lf
+template: qwen3_8
+cutoff_len: 8192            # 冒烟用较短长度，先确认能跑通
+packing: false
+mask_history: true
+overwrite_cache: true
+preprocessing_num_workers: 8
+
+### output
+output_dir: /data/saves/qwen38-27b-smoke
+logging_steps: 1
+save_steps: 10
+save_total_limit: 1
+plot_loss: false
+overwrite_output_dir: true
+
+### train
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 1
+learning_rate: 1.0e-4
+max_steps: 10
+lr_scheduler_type: cosine
+warmup_ratio: 0.05
+bf16: true
+gradient_checkpointing: true
+
+### eval
+per_device_eval_batch_size: 1
+eval_strategy: "no"

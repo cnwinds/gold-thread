@@ -1032,8 +1032,9 @@ def list_virtual_dataset_raw(
     project: str = "",
     q: str = "",
 ) -> Dict[str, Any]:
-    """读取归属该虚拟数据集的原始会话副本列表与回合清洗统计。"""
+    """读取原始副本、回合清洗统计和独立于快照的工作区实时状态。"""
     cfg = cfg or load_config()
+    draft = dataset_draft.load_draft(cfg)
     norm_id = normalize_pack_id(dataset_id)
     dirs = stage_dirs(cfg)
     raw_sessions = (load_index(dirs["raw"] / "index.json").get("sessions") or {})
@@ -1065,6 +1066,7 @@ def list_virtual_dataset_raw(
                 "cas_raw_sha256": "",
                 "snapshot_status": "workspace",
                 "readonly": False,
+                "workspace_usage": _workspace_usage(sid, draft, raw_sessions, gold_sessions),
             }
             if project and pg != project:
                 continue
@@ -1097,6 +1099,7 @@ def list_virtual_dataset_raw(
             "cas_meta_sha256": str(files.get("meta_file") or ""),
             "snapshot_status": status,
             "readonly": True,
+            "workspace_usage": _workspace_usage(sid, draft, raw_sessions, gold_sessions),
         }
         if project and pg != project:
             continue

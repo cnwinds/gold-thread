@@ -492,7 +492,7 @@ def test_viewer_is_read_only(viewer: dict) -> None:
     match = VIEWER_BLOCK.search(HTML)
     assert match is not None
     block = match.group(1)
-    for forbidden in ("method:", "dataset/draft", "toggleVdsSessionSft", "DELETE", '"PUT"', '"POST"'):
+    for forbidden in ("method:", "dataset/draft", "toggleVdsSessionUsage", "DELETE", '"PUT"', '"POST"'):
         assert forbidden not in block
     # 查看器只有翻页与重试按钮，没有写入/提交类动作
     for html in (

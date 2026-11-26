@@ -57,7 +57,7 @@ class ConsoleWorkspaceTests(unittest.TestCase):
                 "loadVirtualDatasetSubView(",
                 "openDatasetSessionDrawer(",
                 "openVirtualTrainSampleDrawer(",
-                "toggleVdsSessionSft(",
+                "toggleVdsSessionUsage(",
             ),
             "collect_drawer": (
                 "openCollectDrawer(",

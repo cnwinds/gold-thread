@@ -1,0 +1,73 @@
+{
+  "version": "v20261027-1736-2715fdbe",
+  "created_at": "2026-10-27T17:36:59+08:00",
+  "config_hash": "b3267c89eaca12e9",
+  "candidates_generated_at": "2026-10-27T16:46:51+08:00",
+  "candidates_config_hash": "b3267c89eaca12e9",
+  "files": {
+    "sft.train.jsonl": {
+      "count": 497,
+      "sha256": "69913a62170fdaed9150b364c010ab2867441871adf6d2bb6f26ec1509459821"
+    },
+    "sft.eval.jsonl": {
+      "count": 149,
+      "sha256": "1428cd861413c90f6ca2d88658fdea81243cec0e484cc3002ca5b807027cd4df"
+    },
+    "dpo.train.jsonl": {
+      "count": 16,
+      "sha256": "7587dc5095ee395441e5576887d87b74da79f83f00b30626fdfc0db816d93da4"
+    },
+    "dpo.eval.jsonl": {
+      "count": 1,
+      "sha256": "b1f5d59a4878b86e2201063a6b6339cdc6c0b86955f259eb381c2663d69de251"
+    },
+    "dpo_w.train.jsonl": {
+      "count": 1,
+      "sha256": "c11f9681d89ca1f090933485a633a337b48002b74a6fc7b09723e6bfda93e360"
+    },
+    "dpo_w.eval.jsonl": {
+      "count": 2,
+      "sha256": "bf8cc6a0a274315562255aa505ddfe8c4cc22ddd2d01fc2db64c976e28a81ab5"
+    }
+  },
+  "counts": {
+    "sft_train": 497,
+    "sft_eval": 149,
+    "dpo_train": 16,
+    "dpo_eval": 1
+  },
+  "excluded": {
+    "status:pending": 18
+  },
+  "excluded_samples": [],
+  "review_snapshot": {
+    "approved": 689,
+    "approved_by": {
+      "human": 689
+    },
+    "candidates": 707,
+    "store_items": 689
+  },
+  "contract": {
+    "split_issues": [],
+    "excluded_by_contract": 0
+  },
+  "dpo_window": {
+    "windowed": 4,
+    "truncated": 0,
+    "dpo_too_long_unwindowed": 4,
+    "dpo_w_invalid": 0
+  },
+  "sessions": [
+    "01a1589b-9d66-70b7-b854-34ad6207a947",
+    "01a1676f-3d2d-76fd-a6c7-f66ae44fc0a5"
+  ],
+  "dataset_info_keys": [
+    "gt_sft_train",
+    "gt_sft_eval",
+    "gt_dpo_train",
+    "gt_dpo_eval",
+    "gt_dpo_w_train",
+    "gt_dpo_w_eval"
+  ]
+}

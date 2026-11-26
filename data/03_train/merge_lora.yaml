@@ -1,0 +1,12 @@
+### 把 SFT LoRA 合并成独立权重，供 DPO 使用：
+###   policy = merged + 新 LoRA（可训练）
+###   ref    = merged（disable_adapter，冻结）
+### 启动：llamafactory-cli export merge_lora.yaml
+model_name_or_path: /data/models/Qwen3.8-27B
+adapter_name_or_path: /data/saves/qwen38-27b-goldthread-sft-ab56c1d1-lf
+template: qwen3_8
+finetuning_type: lora
+export_dir: /data/models/Qwen3.8-27B-merged
+export_size: 5
+export_device: cpu          # 27B 合并走 CPU，不占 GPU 显存
+export_legacy_format: false

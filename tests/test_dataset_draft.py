@@ -226,6 +226,28 @@ class DatasetDraftApiTests(unittest.TestCase):
         self.assertFalse(detail["sft_excluded"])
         self.assertFalse(detail["dataset_excluded"])
 
+    def test_virtual_session_can_restore_either_training_scope_independently(self):
+        self._write_s1_dpo_pair()
+
+        def assert_usage(sft_off, dpo_off):
+            detail = self.client.get("/api/datasets/workspace/sessions/s1")
+            self.assertEqual(200, detail.status_code, detail.text)
+            rows = self.client.get("/api/datasets/workspace/gold").json()["sessions"]
+            cell = next(row for row in rows if row["session_id"] == "s1")["workspace_usage"]
+            self.assertEqual(detail.json()["workspace_usage"], cell)
+            self.assertEqual((sft_off, dpo_off), (cell["sft_excluded"], cell["dpo_excluded"]))
+            self.assertEqual(not sft_off, self._draft_row("step::s1::a1")["included"])
+            self.assertEqual(not dpo_off, self._draft_row("dpo::s1::pair")["included"])
+
+        self._set_scope("session_sft", "s1", "exclude")
+        self._set_scope("session_dpo", "s1", "exclude")
+        assert_usage(True, True)
+        self._set_scope("session_sft", "s1", "auto")
+        assert_usage(False, True)
+        self._set_scope("session_sft", "s1", "exclude")
+        self._set_scope("session_dpo", "s1", "auto")
+        assert_usage(True, False)
+
     def test_project_scope_exclusion_covers_its_sessions_only(self):
         self._set_scope("project", "game::alpha", "exclude")
         row = self._draft_row("step::s1::a1")

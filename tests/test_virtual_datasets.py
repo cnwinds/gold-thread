@@ -452,7 +452,10 @@ def test_datasets_http_endpoints_and_cli_graph(tmp_path: Path, monkeypatch: pyte
 
     r_raw = client.get(f"/api/datasets/{h1}/raw")
     assert r_raw.status_code == 200
-    assert {s["session_id"] for s in r_raw.json()["sessions"]} == {sid1, sid2}
+    raw_rows = {s["session_id"]: s for s in r_raw.json()["sessions"]}
+    assert set(raw_rows) == {sid1, sid2}
+    assert raw_rows[sid1]["workspace_usage"]["in_workspace"] is True
+    assert raw_rows[sid2]["workspace_usage"]["in_workspace"] is False
 
     r_lin = client.get(f"/api/datasets/{h1}/sessions/{sid2[:8]}")
     assert r_lin.status_code == 200
@@ -460,6 +463,7 @@ def test_datasets_http_endpoints_and_cli_graph(tmp_path: Path, monkeypatch: pyte
     assert lin_body["readonly"] is True
     assert lin_body["snapshot_status"] == "workspace_deleted"
     assert lin_body["session_id"] == sid2
+    assert raw_rows[sid2]["workspace_usage"] == lin_body["workspace_usage"]
 
 
 def test_web_console_renders_variant_a_lineage_dag_and_cas_views(tmp_path: Path) -> None:
@@ -628,6 +632,10 @@ def test_session_sft_exclusion_shows_zero_sft_and_preserves_dpo(tmp_path: Path) 
     assert drawer["workspace_usage"] == gamma_after["workspace_usage"]
     drawer_ws = lineage_graph.get_virtual_dataset_session_lineage("workspace", sid3, cfg=cfg)
     assert drawer_ws["workspace_usage"] == gamma_ws_row["workspace_usage"]
+    for dataset_id in (h1, "workspace"):
+        raw_rows = lineage_graph.list_virtual_dataset_raw(dataset_id, cfg=cfg)["sessions"]
+        gamma_raw = next(row for row in raw_rows if row["session_id"] == sid3)
+        assert gamma_raw["workspace_usage"] == drawer_ws["workspace_usage"]
 
     # 恢复后实时叠加归零，历史包仍应保持冻结结果
     curate_tools.curate_exclude(
