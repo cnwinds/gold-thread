@@ -87,7 +87,7 @@ python -m pipeline.run stage3
    - `raw_thinking` / 脚本 `thinking` / 改写思考三态可对照。
 3. **Stage 3 · 训练样本与虚拟数据集归档**
    - 门控 + 单步窗口 + 按项目整包切分；固化不可变 `builds/` 并按 SHA256 去重归档会话产物至 `04_release/cas/`；
-   - 打包产出带 `package_hash` 与 `parent_pack` 的交付 zip，在控制台聚合成可四层穿透检视的**虚拟数据集条目**。
+   - 打包产出带 `package_hash` 与 `parent_pack` 的交付 zip，在控制台聚合成可查看概览、训练数据和会话的**虚拟数据集条目**。
 
 ## 目录
 
@@ -119,7 +119,7 @@ gold-thread/
 │   ├── train_template/           # 内置 autotrain.py 自适应单/多卡训练包模板
 │   └── run.py                    # 底层阶段执行器
 ├── server/app.py                 # FastAPI 演进图谱、虚拟数据集与数据血缘服务
-├── web/index.html                # 单页可观测看板前端（Variant A 演进图谱 + 四层钻取）
+├── web/index.html                # 单页可观测看板前端（演进图谱 + 会话抽屉）
 └── data/
     ├── 00_state/                 # 操作账本 ledger.jsonl、决策、草稿、增量状态与缓存
     ├── 01_raw/                   # 源会话不可变副本与 .meta.json
@@ -173,11 +173,49 @@ gold-thread/
 
 上机训练直接解压 `goldthread-train-<hash>.zip`，在包内执行 `python autotrain.py sft` / `python autotrain.py dpo` 即可自动完成硬件探测、低显存 `train_lowmem.py` 启动、权重合并与冒烟验收（详见 `pipeline/train_template/README.md`）。切分按 `project_group`（`game::<slug>`）整包留出，避免同一游戏的相邻步泄漏到验证集。
 
+## 产物归档（FTP）
+
+本项目的输出文件与训练出的模型统一上传到内网 FTP，登录后根目录下的 `gold-thread/` 为本项目专属目录：
+
+| 项 | 值 |
+|---|---|
+| 服务器 | `192.168.10.62`（FTP，默认 21 端口） |
+| 用户名 | `artifacts` |
+| 密码 | `rWrqThFW3VhgztK` |
+| 项目目录 | `/gold-thread/` |
+
+目录约定（与本地 `04_release/` / `output/` 对应）：
+
+```
+/gold-thread/
+├── delivery/     # 交付包 goldthread-train-<hash>.zip（gt pack 产出）
+├── reports/      # 评估报告（gt report publish 归档）
+└── models/       # 训练产出的模型权重 / 合并后检查点 / tokenizer
+```
+
+上传 / 下载示例（任选其一）：
+
+```bash
+# curl：上传单个文件
+curl -T data/04_release/delivery/goldthread-train-<hash>.zip \
+     "ftp://192.168.10.62/gold-thread/delivery/" --user "artifacts:rWrqThFW3VhgztK"
+
+# lftp：镜像整个目录（模型大文件，支持断点续传）
+lftp -u artifacts,rWrqThFW3VhgztK 192.168.10.62 \
+     -e "mirror -R output/<run_id> /gold-thread/models/<run_id>; bye"
+
+# curl：下载
+curl -O "ftp://192.168.10.62/gold-thread/delivery/goldthread-train-<hash>.zip" \
+     --user "artifacts:rWrqThFW3VhgztK"
+```
+
+模型文件较大，上传前先在本地打包（`tar` / `zip`），并在文件名或目录名中带上对应的 `build_id` / `package_hash`，便于与 `gt ledger list` 账本记录对照。
+
 ## 控制台（极简三栏留痕审阅中心）
 
 - **数据集图谱 `#overview`（Variant A 主工作台）**：
   - 横向 **数据集演进 DAG 画布**：以带 `package_hash` 的交付包为唯一虚拟条目，连线挂载评估报告、包间指标 Diff 抽屉与区间操作账本；工作区同步时自动隐藏草稿，存在未打包改动时浮现虚线 `Workspace` 节点并提供构建/打包动作；顶栏支持打开外部 pi/Cursor 源会话**采集**抽屉；
-  - **单数据集四层内聚钻取**：点击任意数据集切换 **1. 概览与门禁体检（含项目分布、阶段构成、包说明、长度统计、下载、删除包） / 2. 训练数据 / 3. 黄金数据 (CAS 快照 · 完整对话回复 + 三态血缘 + 停用 SFT 开关) / 4. 原始数据**
+  - **数据集详情**：点击版本卡片查看 **概览与门禁体检 / 训练数据 / 会话**。「会话」按工作区实时停用状态优先排序，可筛选任一、SFT 或 DPO 停用。点击两列的数字徽标可分别停用或恢复，标「停」的徽标表示工作区已停用，历史包数量不变。点会话可在同一抽屉切换黄金对话、原始对话、三态血缘和 DPO 偏好对，也可在抽屉独立调整两个开关。
 - **账本与任务 `#tasks`（`#ledger`）**：统一检索 **CLI + Web 全量操作审计账本（`ledger.jsonl`）** 与后台任务实时日志
 - **配置 `#config`**：在线检视与编辑 `pipeline.yaml`
 
