@@ -61,7 +61,7 @@
 | 旧字段 | 现在的含义 | 典型来源 |
 |------|------|----------|
 | **positive** | Teacher 来源标识，仅用于血缘 | 主导模型匹配 `^deepseek` / `^glm-` / `^minimax` |
-| **negative** | Student 来源标识，仅用于血缘 | 主导模型含 `qwen` |
+| **negative** | Student 来源标识，仅用于血缘 | 主导模型含 `qwen` 或以 `goldthread` 开头 |
 | **pending** | 来源未知，无需人工处理 | 规则未命中或主导模型歧义 |
 
 **SFT 与 DPO 不互斥**：同一会话可产生两种产物。控制台不再显示或编辑「正例 / 反例 / 待定」，改为展示主导模型、分析状态与实际 SFT / DPO 产物。旧 `label` 字段与 **`00_state/labels.json`** 仅为历史数据兼容保留；Stage 3 不再用 `sft_labels` 或这些标签限制 SFT。
@@ -216,7 +216,7 @@
 | 数据集草稿与切分计划 | 训练页操作持久化到草稿决策账本；项目归属跨重建稳定，显式重规划才允许批量移动 | [ADR-0006](docs/adr/ADR-0006-dataset-draft-and-split-plan.md) |
 | DPO 评估与不可变 Build | 评估先于构建；Build 固定输入与文件哈希，产品打包只读指定 Build，不自动激活 release | [ADR-0007](docs/adr/ADR-0007-dpo-evaluation-and-immutable-builds.md) |
 | Agent-First 工具集与操作账本 | 统一 `gt` CLI + `SKILL.md`；主构建默认 100% 纯确定性（小模型初筛收至 `gt assist`）；CLI/Web 写操作统一留痕 `00_state/ledger.jsonl`，评估报告归档至 `04_release/reports/` 并呈现在可观测看板 | [ADR-0008](docs/adr/ADR-0008-agent-first-cli-and-operation-ledger.md) |
-| 虚拟数据集、CAS 快照与演进 DAG | 以 `package_hash` 包为虚拟数据集条目（内聚概览/训练/黄金/原始四层）；`04_release/cas/` 按 SHA256 去重归档会话产物实现 100% 历史回放；工作空间按 Clean/Dirty 动态显隐；首页展示演进关系图 | [ADR-0009](docs/adr/ADR-0009-virtual-datasets-cas-and-lineage-dag.md) |
+| 虚拟数据集、CAS 快照与演进 DAG | 以 `package_hash` 包为虚拟数据集条目（内聚概览体检 / 训练切片 / 统一会话列表，黄金 CAS 与原始对话收在会话抽屉）；`04_release/cas/` 按 SHA256 去重归档会话产物实现 100% 历史回放；工作空间按 Clean/Dirty 动态显隐；首页展示演进关系图 | [ADR-0009](docs/adr/ADR-0009-virtual-datasets-cas-and-lineage-dag.md) |
 
 **本地 backlog**（`.scratch/goldthread-backlog/issues/`）：
 

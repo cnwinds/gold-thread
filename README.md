@@ -108,17 +108,31 @@ gold-thread/
 │   ├── report_tools.py           # 评估报告归档与版本演进关联
 │   └── assist_tools.py           # 显式可选的小模型初筛子命令
 ├── pipeline/
+│   ├── steps.py                  # 管线步骤目录：界面与执行的一一对应（唯一事实源）
 │   ├── cas_store.py              # 按 SHA256 去重的内容寻址快照池（04_release/cas）
 │   ├── dataset_build.py          # 不可变 Build 固化与配置校验
+│   ├── dataset_draft.py          # 数据集草稿的服务端决策账本（固化 Build 输入）
+│   ├── curation.py               # 复核结论层：模型评审 + 人工处置 → stage3 有效结论
+│   ├── judge.py                  # 模型判断层：删除/折叠/改写/排除/评分/复核（默认关闭）
+│   ├── judge_bench.py            # judge 模型对照测试
+│   ├── turnclassify.py           # 回合语义分类（根任务/追问/噪音/催促/纠偏）
+│   ├── length_gate.py            # 打包长度处理：observation 软压缩抢救
+│   ├── lf_normalize.py           # ShareGPT → LLaMA-Factory 格式规整
+│   ├── release.py                # 发布、激活与回滚
+│   ├── session_delete.py         # 会话安全级联删除
+│   ├── handoff.py                # 训练集用法交接说明生成
+│   ├── task_registry.py          # 任务中心：Job 元数据与 tasks.json 持久化
 │   ├── package.py                # 交付 zip 打包、parent_pack 血缘与软压缩长度闸门
 │   ├── collect.py                # pi / Cursor 采集入口
-│   ├── common/                   # pilog 解析 · quality 检测 · llm 调用 · format 转换
+│   ├── common/                   # 配置契约 · pilog 解析 · quality 检测 · llm 调用 · 长度统计
 │   ├── stage1_extract.py         # 原始提取与规范 game::<slug> 归组
 │   ├── stage2_gold.py            # 黄金提纯（折叠/剪枝/结构化决策执行）
 │   ├── stage3_synth.py           # 训练数据合成与不可变 Build 固化
 │   ├── train_template/           # 内置 autotrain.py 自适应单/多卡训练包模板
-│   └── run.py                    # 底层阶段执行器
-├── server/app.py                 # FastAPI 演进图谱、虚拟数据集与数据血缘服务
+│   └── run.py                    # 底层阶段执行器（stage1|stage2|stage3|dataset_evaluate|all）
+├── server/
+│   ├── app.py                    # FastAPI 演进图谱、虚拟数据集与数据血缘服务
+│   └── reasoning_proxy.py        # LLaMA-Factory API 思维链标签代理处理
 ├── web/index.html                # 单页可观测看板前端（演进图谱 + 会话抽屉）
 └── data/
     ├── 00_state/                 # 操作账本 ledger.jsonl、决策、草稿、增量状态与缓存
@@ -149,7 +163,7 @@ gold-thread/
 **stage1 来源血缘标识**（`config.labeling`，仅用于血缘统计，不再限制 SFT 去向）：
 
 - `positive`：主导模型匹配 `^deepseek` / `^glm-` / `^minimax`（Teacher 源）
-- `negative`：主导模型匹配 `qwen`（Student 源）
+- `negative`：主导模型匹配 `qwen` 或 `^goldthread`（Student 源）
 - `pending`：模型占比低于 `dominant_ratio_min` 或未匹配规则（来源未知，无需手工干预）
 
 **stage2 产出**：
@@ -228,7 +242,7 @@ paths.data_dir: "data"                          # 相对仓库根目录，可改
 paths.sessions_dir: "~/.pi/agent/sessions"       # 支持 ~ 与绝对路径
 admission.workspace_prefixes: ["--d--crack-"]   # 新项目自动准入
 labeling.positive_model_patterns: ["^deepseek", "^glm-", "^minimax"]
-labeling.negative_model_patterns: ["qwen"]
+labeling.negative_model_patterns: ["qwen", "^goldthread"]
 turns.use_model: false           # 默认纯确定性规则，需要小模型初筛用 gt assist turns
 gold.min_gold_steps: 10          # 低于此步数不进黄金
 judge.enabled: false             # 默认纯确定性，主模型经 gt curate steps 写决策
